@@ -86,7 +86,10 @@ export function afterResponse(task: () => Promise<void>) {
  */
 export async function notifyPurchaseRecorded(row: LedgerRow): Promise<void> {
   const listing =
-    row.ref && (row.purpose === "contact_owner" || row.purpose === "featured_property")
+    row.ref &&
+    (row.purpose === "contact_owner" ||
+      row.purpose === "featured_property" ||
+      row.purpose === "listing_fee")
       ? await listingInfo(row.ref)
       : null;
   const itemName = listing?.name ?? (row.purpose === "template_unlock" ? row.ref : null);

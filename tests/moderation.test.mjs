@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  approvalBlockedReason,
   canViewListing,
   changesReviewedContent,
   designEditNeedsReview,
@@ -226,4 +227,26 @@ test("report rejects NUL in details", () => {
   const r = validateReport({ propertyId: ID, reason: "fraud", details: "price\u0000is wrong" });
   assert.equal(typeof r, "string");
   assert.match(r, /details/);
+});
+
+// --- approval needs the listing fee (paywall on) ------------------------------
+
+test("with the paywall on, an unpaid listing cannot be approved", () => {
+  for (const listingPaid of [false, null, undefined]) {
+    assert.equal(
+      approvalBlockedReason({ paywallEnabled: true, listingPaid }),
+      "listing fee not paid",
+      String(listingPaid),
+    );
+  }
+});
+
+test("with the paywall on, a paid or grandfathered listing can be approved", () => {
+  assert.equal(approvalBlockedReason({ paywallEnabled: true, listingPaid: true }), null);
+});
+
+test("with the paywall off, nothing blocks approval", () => {
+  for (const listingPaid of [true, false, null, undefined]) {
+    assert.equal(approvalBlockedReason({ paywallEnabled: false, listingPaid }), null, String(listingPaid));
+  }
 });

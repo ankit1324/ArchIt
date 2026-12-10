@@ -366,3 +366,12 @@ test("listing: client cannot set server-side design fields", () => {
   assert.ok(!("designSnapshot" in r));
   assert.ok(!("designPublished" in r));
 });
+
+test("listing: client cannot set the server-decided money fields", () => {
+  const r = validateListing(
+    listing({ listingPaid: true, listing_paid: true, featured: true, status: "live" }),
+  );
+  for (const key of ["listingPaid", "listing_paid", "status"]) assert.ok(!(key in r), key);
+  // featured is carried for the form but never written: listingToRow and the
+  // routes take it from the ledger (tests/listing-fee.test.mjs)
+});

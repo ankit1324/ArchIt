@@ -7,16 +7,27 @@ import { paiseToRupees } from "./youpi-signature.ts";
  *   POST /api/v1/payments        — open a checkout session for a fixed amount
  *   GET  /api/v1/payments/:id    — read status + our metadata back
  *
- * The gateway authenticates merchants with one shared secret: it signs the
- * webhooks and, sent as `X-Merchant-Key`, unlocks the private view of
- * GET /payments/:id (the only view that returns `metadata`). It never reaches
- * the browser — the client only receives a `checkoutUrl` to embed.
+ * Two separate secrets, neither of which reaches the browser (the client only
+ * receives a `checkoutUrl` to embed):
+ *   - YOUPI_MERCHANT_KEY, sent as `X-Merchant-Key`: authorises payment creation
+ *     and unlocks the private view of GET /payments/:id (the only view that
+ *     returns `metadata`). The gateway checks it against the merchant's API key
+ *     hash, which stops matching the webhook secret once the key is rotated.
+ *   - YOUPI_WEBHOOK_SECRET: only the HMAC key for incoming webhooks
+ *     (lib/youpi-signature.ts). Never sent as a header.
  *
  * fetch and env are injected so this file has no "server-only" import and can
  * be unit-tested with a stubbed fetch; lib/youpi.ts wires the real ones.
  */
 
-export const YOUPI_TERMINAL = ["SUCCESS", "FAILED", "EXPIRED", "CANCELLED"] as const;
+export const YOUPI_TERMINAL = [
+  "OBSERVED_SUCCESS",
+  "RECONCILED",
+  "SUCCESS",
+  "FAILED",
+  "EXPIRED",
+  "CANCELLED",
+] as const;
 
 export interface YoupiPayment {
   paymentId: string;
@@ -26,8 +37,14 @@ export interface YoupiPayment {
   /** Paise as a string, "5000" */
   amountPaise: string;
   currency: string;
-  /** INITIATED | ACTIVE | QUEUED | PROCESSING | SUCCESS | FAILED | EXPIRED | CANCELLED */
+  /**
+   * INITIATED | ACTIVE | QUEUED | PROCESSING | OBSERVED_SUCCESS | RECONCILED |
+   * MANUAL_REVIEW | SUCCESS (a COD/counter order, not money) | FAILED | EXPIRED |
+   * CANCELLED. Only OBSERVED_SUCCESS/RECONCILED on method UPI is paid.
+   */
   status: string;
+  /** UPI | MANUAL_UPI | COD | CASH_COUNTER | CARD_COUNTER */
+  method?: string;
   checkoutUrl?: string;
   completedAt?: string | null;
   /** Only present when the request carried a valid X-Merchant-Key. */
@@ -35,12 +52,15 @@ export interface YoupiPayment {
 }
 
 export interface YoupiWebhookEvent {
-  event: "SUCCESS" | "FAILED" | "EXPIRED" | "CANCELLED" | string;
+  /** OBSERVED_SUCCESS | RECONCILED | MANUAL_REVIEW | SUCCESS | FAILED | EXPIRED | CANCELLED | … */
+  event: string;
   paymentId: string;
   orderId: string;
   amount?: string;
   amountPaise?: number | string;
   currency?: string;
+  /** UPI | MANUAL_UPI | COD | CASH_COUNTER | CARD_COUNTER */
+  method?: string;
   utr?: string;
   completedAt?: string;
   metadata?: Record<string, unknown>;
@@ -90,7 +110,7 @@ async function parse<T>(res: Response, what: string): Promise<T> {
 
 export interface YoupiClientDeps {
   fetch(url: string, init: RequestInit): Promise<Response>;
-  /** Reads YOUPI_API_URL, YOUPI_WEBHOOK_SECRET and YOUPI_MERCHANT_ID. */
+  /** Reads YOUPI_API_URL, YOUPI_MERCHANT_KEY and YOUPI_MERCHANT_ID. */
   env(name: string): string | undefined;
   /** Defaults to YOUPI_TIMEOUT_MS. */
   timeoutMs?: number;
@@ -113,9 +133,9 @@ export function createYoupiClient(deps: YoupiClientDeps) {
   function merchantHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      // Proves we own the merchant: gates the private GET view (metadata) and,
-      // when the gateway is configured to require it, payment creation.
-      "X-Merchant-Key": requireEnv("YOUPI_WEBHOOK_SECRET"),
+      // Proves we own the merchant: required for payment creation and gates the
+      // private GET view (metadata). Its own key, not the webhook secret.
+      "X-Merchant-Key": requireEnv("YOUPI_MERCHANT_KEY"),
     };
     const merchantId = deps.env("YOUPI_MERCHANT_ID");
     if (merchantId) headers["X-Merchant-Id"] = merchantId;

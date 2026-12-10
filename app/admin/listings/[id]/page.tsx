@@ -56,6 +56,12 @@ export default async function AdminListing({ params }: { params: Promise<{ id: s
             title={
               <>
                 {l.building_name || l.address} <Badge label={l.status} />
+                {!l.listing_paid && (
+                  <>
+                    {" "}
+                    <Badge label="unpaid" />
+                  </>
+                )}
                 {l.featured && (
                   <span className="ml-2 align-middle font-sans text-[13px] font-semibold text-ink-soft">
                     ★ featured

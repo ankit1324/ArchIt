@@ -20,7 +20,7 @@ const PRODUCTS = [
     name: "ArchIt Find",
     tagline: "Every home, on a living map",
     body: "Fly over a 3D satellite city, browse real listings, list your own property and reach owners directly.",
-    badge: PAYWALL_ENABLED ? `Free listing · ${feeLabel("contact_owner")} contact` : "Free",
+    badge: PAYWALL_ENABLED ? `${feeLabel("listing_fee")} to list · ${feeLabel("contact_owner")} contact` : "Free",
     badgeClass: "border border-line-strong bg-paper text-ink",
     tint: "bg-[#eee5d9]",
     cta: "Open the map",
