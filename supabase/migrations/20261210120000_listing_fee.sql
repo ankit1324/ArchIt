@@ -1,29 +1,23 @@
 -- ₹50 listing fee. Additive: one new column, two re-created CHECKs and one
--- partial unique index. The only DML is the backfill below.
+-- partial unique index. No DML.
 
 -- ---------------------------------------------------------------------------
 -- 1. properties.listing_paid
 --
 --    Set true by the listing_fee purchase (lib/record-purchase.ts, scoped to
---    the owner) and by POST /api/properties while the paywall is off. Never
---    taken from a request body. With the paywall on, admin approve refuses a
---    listing where it is false.
+--    the owner). POST /api/properties always writes it explicitly:
+--    !PAYWALL_ENABLED, so a listing made while payments are off is free for
+--    good and one made while they are on starts unpaid. Never taken from a
+--    request body. With the paywall on, admin approve refuses a listing where
+--    it is false.
 --
---    Every row that exists today is grandfathered (backfill true): those
---    listings were made while listing was free. The backfill runs only when
---    the column is first added, so replaying this migration after new unpaid
---    listings exist does not mark them paid.
+--    DEFAULT true, not false: every existing row is grandfathered by the
+--    default itself (no UPDATE, no table rewrite), and a listing inserted by
+--    the previous app version between this migration and the deploy (which
+--    does not know the column) is free too, as it should be while payments
+--    are off. Apply this migration before deploying the code that reads it.
 -- ---------------------------------------------------------------------------
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'properties' AND column_name = 'listing_paid'
-  ) THEN
-    ALTER TABLE properties ADD COLUMN listing_paid boolean NOT NULL DEFAULT false;
-    UPDATE properties SET listing_paid = true;
-  END IF;
-END $$;
+ALTER TABLE properties ADD COLUMN IF NOT EXISTS listing_paid boolean NOT NULL DEFAULT true;
 
 -- ---------------------------------------------------------------------------
 -- 2. 'listing_fee' joins both purpose CHECKs.
@@ -35,8 +29,10 @@ END $$;
 --
 --    Each constraint is replaced only when its current definition lacks
 --    'listing_fee', so replaying the migration is a no-op. NOT VALID enforces
---    the new set on every write at once; the new set is a superset of the old
---    one, so validating existing rows cannot fail.
+--    the new set on every write at once. Validating old rows is best-effort,
+--    as in 20261028120100: payment_orders_purpose_chk may have been left NOT
+--    VALID there because of historical rows, and those must not abort this
+--    migration. They are reported instead.
 -- ---------------------------------------------------------------------------
 DO $$
 BEGIN
@@ -54,7 +50,11 @@ BEGIN
           'add_property' -- retired, historical rows only
         )
       ) NOT VALID;
-    ALTER TABLE purchases VALIDATE CONSTRAINT purchases_purpose_chk;
+    BEGIN
+      ALTER TABLE purchases VALIDATE CONSTRAINT purchases_purpose_chk;
+    EXCEPTION WHEN check_violation THEN
+      RAISE WARNING 'purchases_purpose_chk left NOT VALID: historical rows violate it. Find them with: SELECT * FROM purchases WHERE purpose NOT IN (''contact_owner'', ''featured_property'', ''builder_unlock'', ''template_unlock'', ''listing_fee'', ''add_property'');';
+    END;
   END IF;
 END $$;
 
@@ -73,7 +73,11 @@ BEGIN
           'template_unlock', 'listing_fee'
         )
       ) NOT VALID;
-    ALTER TABLE payment_orders VALIDATE CONSTRAINT payment_orders_purpose_chk;
+    BEGIN
+      ALTER TABLE payment_orders VALIDATE CONSTRAINT payment_orders_purpose_chk;
+    EXCEPTION WHEN check_violation THEN
+      RAISE WARNING 'payment_orders_purpose_chk left NOT VALID: historical rows violate it. Find them with: SELECT * FROM payment_orders WHERE purpose NOT IN (''contact_owner'', ''featured_property'', ''builder_unlock'', ''template_unlock'', ''listing_fee'');';
+    END;
   END IF;
 END $$;
 

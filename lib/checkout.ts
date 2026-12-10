@@ -53,9 +53,12 @@ const START_FAILED = "Could not start the payment. Nothing was charged — pleas
  * paid     — a payment was just verified server-side
  * unlocked — nothing to pay: already owned (409) or payments are switched off
  *            (410, lib/paywall.ts — everything is free)
+ * pending  — paid, but the gateway is still confirming it (verify-payment 202:
+ *            settling or held for review); the webhook finishes it, so the
+ *            user must not be asked to pay again
  * failed   — cancelled, expired, failed or unconfirmed
  */
-type CheckoutOutcome = "paid" | "unlocked" | "failed";
+export type CheckoutOutcome = "paid" | "unlocked" | "pending" | "failed";
 
 function loadScript(portalUrl: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -130,10 +133,10 @@ async function openCheckout(
   return new Promise<CheckoutOutcome>((resolve) => {
     let settled = false;
     let verificationStarted = false;
-    const finish = (ok: boolean) => {
+    const finish = (outcome: boolean | "pending") => {
       if (settled) return;
       settled = true;
-      resolve(ok ? "paid" : "failed");
+      resolve(outcome === "pending" ? "pending" : outcome ? "paid" : "failed");
     };
 
     const verify = async (result?: YoupiResult) => {
@@ -156,7 +159,7 @@ async function openCheckout(
         // not be pushed toward paying again.
         if (v.status === 202) {
           window.alert(CONFIRM_PENDING);
-          finish(false);
+          finish("pending");
           return;
         }
         if (!v.ok) window.alert(CONFIRM_FAILED);
@@ -205,9 +208,23 @@ export async function payFee(
   description: string,
   ref?: string,
 ): Promise<boolean> {
+  const outcome = await checkoutFee(purpose, description, ref);
+  return outcome === "paid" || outcome === "unlocked";
+}
+
+/**
+ * payFee with the full outcome, for callers that must tell "still being
+ * confirmed" (pending) apart from "not paid" (failed), e.g. so they do not
+ * send the user to pay a second time.
+ */
+export async function checkoutFee(
+  purpose: FeePurpose,
+  description: string,
+  ref?: string,
+): Promise<CheckoutOutcome> {
   funnel("unlock_started", purpose);
   const outcome = await openCheckout(purpose, description, ref);
   // only a real, verified payment completes the funnel
   if (outcome === "paid") funnel("unlock_completed", purpose);
-  return outcome !== "failed";
+  return outcome;
 }

@@ -86,6 +86,15 @@ export async function POST(request: Request) {
         .update({ status })
         .eq("payment_id", paymentId)
         .eq("status", "open"),
+    // a restarted payment takes over its order row, so the reconciler sweeps
+    // the payment that was actually paid; recorded / refund rows are left alone
+    rememberPayment: (paymentId, orderId) =>
+      db
+        .from("payment_orders")
+        .update({ payment_id: paymentId, status: "open" })
+        .eq("order_id", orderId)
+        .neq("payment_id", paymentId)
+        .in("status", ["open", "failed", "expired", "cancelled"]),
     report: reportIncident,
     log: (level, message) => (level === "error" ? console.error(message) : console.warn(message)),
   });

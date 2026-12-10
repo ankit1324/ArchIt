@@ -96,3 +96,29 @@ test("the AI photo request needs the builder unlock while the paywall is on", ()
   assert.match(post, /builderUnlockError\(userId\)/);
   assert.ok(post.indexOf("builderUnlockError") < post.indexOf("readBodyCapped"), "before any work");
 });
+
+test("lib/purchases.ts scopes the order and listing writes", () => {
+  const src = strip(read("lib/purchases.ts"));
+  // the listing flag only ever flips on the payer's own listing
+  assert.match(
+    src,
+    /update\(\{ listing_paid: true \}\)\.eq\("id", propertyId\)\.eq\("user_id", userId\)/,
+  );
+  // markOrderRecorded never overwrites refund_due / refunded
+  assert.match(src, /update\(\{ status: "recorded" \}\)[\s\S]*?\.in\("status", \["open", "failed", "expired", "cancelled"\]\)/);
+  // the order lookup falls back to order_id and never filters on status, so a
+  // payment on a closed order is still found and recorded
+  const load = src.slice(src.indexOf("loadOrder:"), src.indexOf("markOrderRecorded:"));
+  assert.ok(load.includes('.eq("payment_id", paymentId)'));
+  assert.ok(load.includes('.eq("order_id", orderId)'));
+  assert.ok(!load.includes('"status"'), "loadOrder must not filter on status");
+});
+
+test("the webhook route links a restarted payment only to an unsettled order", () => {
+  const src = strip(read("app/api/webhooks/youpi/route.ts"));
+  const remember = src.slice(src.indexOf("rememberPayment:"), src.indexOf("report: reportIncident"));
+  assert.ok(remember.includes('update({ payment_id: paymentId, status: "open" })'));
+  assert.ok(remember.includes('.eq("order_id", orderId)'));
+  assert.ok(remember.includes('.neq("payment_id", paymentId)'));
+  assert.ok(remember.includes('.in("status", ["open", "failed", "expired", "cancelled"])'));
+});

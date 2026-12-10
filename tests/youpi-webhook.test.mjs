@@ -10,11 +10,18 @@ import { handleYoupiEvent, NON_RETRYABLE } from "../lib/youpi-webhook.ts";
 const PAYMENT_ID = "c7942127-14e3-469a-9e4a-9359a16f903a";
 
 /** A handler over in-memory fakes; `calls` records every side effect. */
-function harness({ record = null, recordThrows = null, closeError = null, closeThrows = null } = {}) {
-  const calls = { records: [], closes: [], reports: [], logs: [] };
+function harness({
+  record = null,
+  recordThrows = null,
+  closeError = null,
+  closeThrows = null,
+  rememberError = null,
+} = {}) {
+  const calls = { records: [], closes: [], remembers: [], reports: [], logs: [], seq: [] };
   const deps = {
     async recordPurchase(paymentId, userId, options) {
       calls.records.push({ paymentId, userId, options });
+      calls.seq.push("record");
       if (recordThrows) throw recordThrows;
       return record;
     },
@@ -22,6 +29,11 @@ function harness({ record = null, recordThrows = null, closeError = null, closeT
       calls.closes.push({ paymentId, status });
       if (closeThrows) throw closeThrows;
       return { error: closeError };
+    },
+    async rememberPayment(paymentId, orderId) {
+      calls.remembers.push({ paymentId, orderId });
+      calls.seq.push("remember");
+      return { error: rememberError };
     },
     report(kind, message, context) {
       calls.reports.push({ kind, message, context });
@@ -179,4 +191,41 @@ test("a gateway lookup that throws answers 500", async () => {
     status: 500,
     body: { error: "payment lookup failed" },
   });
+});
+
+// --- restarted payments: the order row follows the paid payment --------------
+
+test("a paid UPI event links its order (restart suffix stripped) before recording", async () => {
+  const { handle, calls } = harness();
+  const res = await handle(event("OBSERVED_SUCCESS", { orderId: "listing_fee_abc_123-R2" }));
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls.remembers, [{ paymentId: PAYMENT_ID, orderId: "listing_fee_abc_123" }]);
+  assert.deepEqual(calls.seq, ["remember", "record"]);
+});
+
+test("linking the order fails: 500 so YouPI retries, nothing recorded yet", async () => {
+  const { handle, calls } = harness({ rememberError: { message: "db down" } });
+  const res = await handle(event("RECONCILED", { orderId: "builder_unlock_x_1" }));
+  assert.equal(res.status, 500);
+  nothingGranted(calls);
+});
+
+test("only a paid UPI event links an order: not COD, not SUCCESS, not closing or review events", async () => {
+  for (const e of [
+    event("OBSERVED_SUCCESS", { orderId: "o_1", method: "COD" }),
+    event("SUCCESS", { orderId: "o_1" }),
+    event("MANUAL_REVIEW", { orderId: "o_1" }),
+    event("CANCELLED", { orderId: "o_1" }),
+  ]) {
+    const { handle, calls } = harness();
+    await handle(e);
+    assert.deepEqual(calls.remembers, [], `${e.event}/${e.method}`);
+  }
+});
+
+test("a paid event without an orderId still records (nothing to link)", async () => {
+  const { handle, calls } = harness();
+  await handle(event("OBSERVED_SUCCESS"));
+  assert.deepEqual(calls.remembers, []);
+  assert.equal(calls.records.length, 1);
 });

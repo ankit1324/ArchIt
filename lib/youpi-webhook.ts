@@ -1,4 +1,5 @@
 import { isPaid, type PurchaseFailure } from "./payment-validation.ts";
+import { baseOrderId } from "./record-purchase.ts";
 
 /**
  * What to do with one verified YouPI webhook event, with every side effect
@@ -41,6 +42,7 @@ export type ClosedOrderStatus = (typeof CLOSING_EVENTS)[keyof typeof CLOSING_EVE
 export interface WebhookEventInput {
   event?: unknown;
   paymentId?: unknown;
+  orderId?: unknown;
   method?: unknown;
 }
 
@@ -59,6 +61,21 @@ export interface WebhookDeps {
   closeOrder(
     paymentId: string,
     status: ClosedOrderStatus,
+  ): PromiseLike<{ error: { message: string } | null }>;
+  /**
+   * Point our order at the payment this signed event is about, before anything
+   * is recorded: payment_orders.payment_id = paymentId and status 'open',
+   * for the row whose order_id is `orderId` (restart suffix already stripped),
+   * only when it holds a different payment and is not recorded or owed back.
+   * A restarted checkout opens a new payment on the same order; without this
+   * the reconciler would only ever re-read the original (cancelled) payment, so
+   * a paid restart whose recording failed here would be lost for good. It
+   * grants nothing: recordPurchase and the reconciler still verify the payment
+   * with the gateway.
+   */
+  rememberPayment(
+    paymentId: string,
+    orderId: string,
   ): PromiseLike<{ error: { message: string } | null }>;
   report(
     kind: "payment_manual_review",
@@ -144,6 +161,25 @@ export async function handleYoupiEvent(
       `YouPI webhook: ${name} on payment ${paymentId} via ${method ?? "unknown method"}, not UPI — nothing granted`,
     );
     return ok("ignored");
+  }
+
+  const orderId = typeof input.orderId === "string" ? baseOrderId(input.orderId) : "";
+  if (orderId) {
+    try {
+      const { error } = await deps.rememberPayment(paymentId, orderId);
+      if (error) {
+        // 500 so YouPI redelivers: recording would most likely fail on the same
+        // database anyway, and the order must know this payment first
+        deps.log("error", `YouPI webhook: could not link payment ${paymentId} to order ${orderId}: ${error.message}`);
+        return { status: 500, body: { error: "could not link payment" } };
+      }
+    } catch (e) {
+      deps.log(
+        "error",
+        `YouPI webhook: linking payment ${paymentId} to order ${orderId} threw: ${e instanceof Error ? e.message : e}`,
+      );
+      return { status: 500, body: { error: "could not link payment" } };
+    }
   }
 
   try {

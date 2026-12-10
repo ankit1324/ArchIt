@@ -209,6 +209,8 @@ test("treats entitlement index violations as a second, distinct charge", () => {
     "purchases_one_time",
     "purchases_contact_ref",
     "purchases_featured_ref",
+    "purchases_template_ref",
+    "purchases_listing_ref",
   ]) {
     assert.equal(
       isSamePaymentConflict({

@@ -140,19 +140,28 @@ test("the listing-fee migration exists and sorts after every earlier migration",
   assert.equal(listingFee.index, migrations.length - 1, "it is the newest migration");
 });
 
-test("listing_fee adds properties.listing_paid, not null default false, backfilled true once", () => {
+test("listing_fee adds properties.listing_paid, not null default true, with no backfill", () => {
+  // default true grandfathers every existing row without an UPDATE, and keeps
+  // a listing inserted by the previous app version (which does not know the
+  // column) free during the window between migration and deploy
   assert.match(
     listingFee.sql,
-    /alter table properties add column listing_paid boolean not null default false/,
+    /alter table properties add column if not exists listing_paid boolean not null default true/,
   );
-  assert.match(listingFee.sql, /update properties set listing_paid = true/);
-  // the backfill sits inside the same guarded block as the column add, so a
-  // replay can never mark a newer, unpaid listing as paid
-  const guard = listingFee.sql.indexOf("information_schema.columns");
-  const add = listingFee.sql.indexOf("add column listing_paid");
-  const backfill = listingFee.sql.indexOf("update properties set listing_paid = true");
-  const end = listingFee.sql.indexOf("end if", backfill);
-  assert.ok(guard !== -1 && guard < add && add < backfill && backfill < end);
+  assert.doesNotMatch(listingFee.sql, /update properties/);
+});
+
+test("listing_fee validates both purpose CHECKs best-effort, never aborting on old rows", () => {
+  for (const constraint of ["purchases_purpose_chk", "payment_orders_purpose_chk"]) {
+    const validate = listingFee.sql.indexOf(`validate constraint ${constraint}`);
+    assert.ok(validate !== -1, `${constraint} is validated`);
+    const handler = listingFee.sql.indexOf("exception when check_violation", validate);
+    const nextValidate = listingFee.sql.indexOf("validate constraint", validate + 1);
+    assert.ok(
+      handler !== -1 && (nextValidate === -1 || handler < nextValidate),
+      `${constraint} validation catches check_violation`,
+    );
+  }
 });
 
 test("listing_fee joins both purpose CHECKs and purchases keeps add_property", () => {

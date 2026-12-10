@@ -26,7 +26,7 @@ import PropertyDetailPanel, { invalidateListing } from "@/components/PropertyDet
 import AddPropertyForm, {
   type PropertyDraft,
 } from "@/components/AddPropertyForm";
-import { payFee } from "@/lib/checkout";
+import { checkoutFee, payFee } from "@/lib/checkout";
 import { feeLabel } from "@/lib/fees";
 import { PAYWALL_ENABLED } from "@/lib/paywall";
 import { celebrate, notify } from "@/components/Celebration";
@@ -515,21 +515,27 @@ export default function FindClient({
       // listing (pending, unpaid) — the dashboard has a Pay button for it.
       let awaitingFee = false;
       if (!editing && PAYWALL_ENABLED && saved.listingPaid !== true) {
-        let paidFee = false;
+        let outcome: Awaited<ReturnType<typeof checkoutFee>> = "failed";
         try {
-          paidFee = await payFee(
+          outcome = await checkoutFee(
             "listing_fee",
             `Listing fee — ${feeLabel("listing_fee")}`,
             saved.id,
           );
-          if (paidFee) {
+          if (outcome === "paid" || outcome === "unlocked") {
             const fresh = await fetch(`/api/properties/${saved.id}`);
             if (fresh.ok) Object.assign(saved, await fresh.json());
           }
         } catch {
-          paidFee = false;
+          outcome = "failed";
         }
-        if (!paidFee) {
+        if (outcome === "pending") {
+          // paid, still being confirmed: never point them at the Pay button
+          awaitingFee = true;
+          notify(
+            "Payment received \u2014 it\u2019s being confirmed. Your listing goes to review once it is. Don\u2019t pay again.",
+          );
+        } else if (outcome === "failed") {
           awaitingFee = true;
           notify(
             `Pay ${feeLabel("listing_fee")} from your dashboard to send it for review.`,

@@ -121,6 +121,22 @@ test("payFee treats a 202 (still settling) as not-yet-unlocked, without a failur
   assert.doesNotMatch(alerts[0], /could not be confirmed/);
 });
 
+test("checkoutFee tells a still-confirming payment (202) apart from a failed one", async () => {
+  global.window.alert = () => {};
+  installYoupi((options) => {
+    setTimeout(() => options.onSuccess({ status: "OBSERVED_SUCCESS" }), 5);
+  });
+  installFetch({ verifyStatus: 202 });
+  const { checkoutFee } = await import("../lib/checkout.ts");
+  assert.equal(await checkoutFee("listing_fee", "Listing fee", "prop_1"), "pending");
+
+  installYoupi((options) => {
+    setTimeout(() => options.onCancelled({ status: "CANCELLED" }), 5);
+  });
+  installFetch();
+  assert.equal(await checkoutFee("listing_fee", "Listing fee", "prop_1"), "failed");
+});
+
 test("payFee passes the server-issued checkoutUrl and portalUrl to youpi.js", async () => {
   const calls = installYoupi((options) => {
     setTimeout(() => options.onCancelled({ status: "CANCELLED" }), 5);

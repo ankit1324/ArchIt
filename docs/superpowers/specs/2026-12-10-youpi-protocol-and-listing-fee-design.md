@@ -129,7 +129,9 @@ still recorded (recordPurchase does not check order status) and then marked
 `verify-payment` gets the paymentId from youpi.js's success callback
 (`r.payment_id`) when present, else the one create-order returned, so a
 buyer who restarted inside the checkout is verified against the payment
-they actually paid.
+they actually paid. `checkoutFee` returns the full outcome, including
+`pending` (verify answered 202), so the find page never tells a buyer whose
+payment is still being confirmed to pay again (added after agy review).
 
 ### Reconciler (`lib/reconcile.ts`, `app/api/cron/reconcile/route.ts`)
 
@@ -141,11 +143,13 @@ they actually paid.
   report `reconcile_failed` once ("non-UPI payment on a UPI order").
 - Repair step: besides featured flips, re-apply `listing_paid` for
   `listing_fee` purchases whose listing lacks it.
-- Known limit: the sweep reads the order's original payment id. If a
-  restarted payment's webhook never arrives, the sweep sees the original
-  as CANCELLED and closes the order. YouPI's webhook outbox is durable and
-  retried, and `verify-payment` covers the in-browser case, so this is
-  accepted and noted.
+- Restarted payments: a signed paid webhook first points the order row at
+  its payment (`payment_id = new id`, status `open`, only when the row is not
+  recorded or owed back), then records. If recording fails, the sweep reads
+  the paid payment, not the cancelled original. (Added after Codex review.)
+- Remaining limit: a restarted payment whose webhook never arrives at all,
+  and whose verify-payment never ran, is invisible to us. YouPI's webhook
+  outbox is durable and retried, so this is accepted.
 
 ### Merchant key (`lib/youpi-client.ts`)
 
@@ -171,10 +175,14 @@ Vercel takes effect on the next deployment (a redeploy, not a code change).
   `ORDER_DESCRIPTIONS`, email labels, pricing page, terms, refunds, README,
   SuiteDashboard badge ("₹50 to list · ₹50 contact" when on).
 - Migration `supabase/migrations/20261210120000_listing_fee.sql` (additive):
-  - `properties.listing_paid boolean not null default false`;
-    backfill `true` for every existing row (grandfathered).
+  - `properties.listing_paid boolean not null default true`: existing rows
+    are grandfathered by the default (no UPDATE), and a listing inserted by
+    the previous app version between migration and deploy stays free. The
+    app always writes the value explicitly. Apply the migration before
+    deploying the code (the code selects the column).
   - `purchases_purpose_chk` and `payment_orders_purpose_chk`: re-create
-    with `listing_fee` added (keep `add_property` on purchases).
+    with `listing_fee` added (keep `add_property` on purchases); validation
+    of old rows is best-effort (warning, not abort), as in 20261028120100.
   - `CREATE UNIQUE INDEX purchases_listing_ref ON purchases (user_id, purpose, ref) WHERE purpose = 'listing_fee'`.
   - `purchases_ref_matches_purpose_chk` already requires a ref for it.
 - `POST /api/properties`: insert `listing_paid: !PAYWALL_ENABLED` (listings
