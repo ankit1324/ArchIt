@@ -136,13 +136,20 @@ async function openCheckout(
       resolve(ok ? "paid" : "failed");
     };
 
-    const verify = async () => {
+    const verify = async (result?: YoupiResult) => {
       verificationStarted = true;
+      // "End and restart" inside the checkout opens a new payment on the same
+      // order. youpi.js reports the one that was actually paid; the server
+      // re-reads it from the gateway, so this is a lookup key, not proof.
+      const paymentId =
+        typeof result?.payment_id === "string" && result.payment_id
+          ? result.payment_id
+          : order.paymentId;
       try {
         const v = await fetch("/api/verify-payment", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ paymentId: order.paymentId }),
+          body: JSON.stringify({ paymentId }),
         });
         // 202 = the payment is real and the gateway is still settling it.
         // The webhook finishes it, so this is not an error and the user must
@@ -169,7 +176,7 @@ async function openCheckout(
         name: "ArchIt Find",
         description,
         theme: { color: "#4a2b4f" },
-        onSuccess: () => void verify(),
+        onSuccess: (r) => void verify(r),
         onFailed: () => finish(false),
         onExpired: () => finish(false),
         onCancelled: () => finish(false),

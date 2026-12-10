@@ -1,16 +1,10 @@
+import { reportIncident } from "@/lib/alert";
+import { db } from "@/lib/db";
 import { recordPurchase } from "@/lib/purchases";
 import { checkRateLimit, ipKey, rateLimitedResponse } from "@/lib/rate-limit";
 import { readBodyCapped } from "@/lib/request";
 import { verifyWebhookSignature, type YoupiWebhookEvent } from "@/lib/youpi";
-
-/**
- * Failures that retrying the same delivery cannot change: the payment is
- * not SUCCESS / wrong amount / already owned / still pending (the gateway
- * will send a fresh SUCCESS event when it settles). Acknowledge with 200 so
- * the gateway stops redelivering; only genuine 5xx (our DB, our config,
- * their API) stays non-2xx to trigger a retry.
- */
-const NON_RETRYABLE = new Set([202, 400, 402, 409]);
+import { handleYoupiEvent } from "@/lib/youpi-webhook";
 
 /**
  * A gateway event is a few hundred bytes. Anything past this is not ours,
@@ -29,8 +23,9 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
  * point here; it signs every delivery with HMAC-SHA256(webhookSecret, body)
  * in `X-Gateway-Signature`.
  *
- * Only SUCCESS grants anything, and even then the session is re-fetched from
- * the gateway before the ledger is touched — the body is a hint, not proof.
+ * Only OBSERVED_SUCCESS / RECONCILED on method UPI grant anything, and even then
+ * the payment is re-fetched from the gateway before the ledger is touched — the
+ * body is a hint, not proof. What each event does lives in lib/youpi-webhook.ts.
  */
 export async function POST(request: Request) {
   // Unauthenticated endpoint: throttle per source before doing HMAC work.
@@ -81,36 +76,18 @@ export async function POST(request: Request) {
     return Response.json({ error: "invalid body" }, { status: 400 });
   }
 
-  if (event.event !== "SUCCESS") {
-    // FAILED / EXPIRED / CANCELLED: nothing to grant, nothing to roll back —
-    // the ledger only ever holds completed payments.
-    return Response.json({ received: true });
-  }
-  if (typeof event.paymentId !== "string" || !event.paymentId) {
-    return Response.json({ error: "missing paymentId" }, { status: 400 });
-  }
-
-  try {
-    // poll: false — the gateway only fires SUCCESS after it has settled, so
-    // there is nothing to wait for here.
-    const failure = await recordPurchase(event.paymentId, null, { poll: false });
-    if (failure) {
-      if (NON_RETRYABLE.has(failure.status)) {
-        // recordPurchase already logged the specifics (incl. DUPLICATE CHARGE)
-        console.warn(
-          `YouPI webhook: payment ${event.paymentId} not recorded (${failure.status} ${failure.error}) — acknowledged, no retry`,
-        );
-        return Response.json({ received: true, outcome: failure.error });
-      }
-      console.error(
-        `YouPI webhook: payment ${event.paymentId} failed (${failure.status} ${failure.error}) — asking gateway to retry`,
-      );
-      return Response.json({ error: failure.error }, { status: failure.status });
-    }
-  } catch (error) {
-    console.error("YouPI webhook payment lookup failed:", error);
-    return Response.json({ error: "payment lookup failed" }, { status: 500 });
-  }
-
-  return Response.json({ received: true });
+  const result = await handleYoupiEvent(event, {
+    recordPurchase,
+    // only `open` rows: a late payment on an already closed order must still
+    // be recorded, and a recorded or refunded order must not be reopened
+    closeOrder: (paymentId, status) =>
+      db
+        .from("payment_orders")
+        .update({ status })
+        .eq("payment_id", paymentId)
+        .eq("status", "open"),
+    report: reportIncident,
+    log: (level, message) => (level === "error" ? console.error(message) : console.warn(message)),
+  });
+  return Response.json(result.body, { status: result.status });
 }

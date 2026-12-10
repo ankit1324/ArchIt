@@ -189,6 +189,13 @@ export default function TermsPage() {
             )}
             <ul className="mt-4 list-disc space-y-2.5 pl-5 marker:text-accent">
               <li>
+                <strong className="font-semibold text-ink">Listing Fee</strong> — ₹
+                {FEES.listing_fee / 100} per listing, payable before the
+                listing can be approved to appear on the map. Paying the fee
+                does not guarantee approval; every listing is reviewed under
+                these Terms.
+              </li>
+              <li>
                 <strong className="font-semibold text-ink">Contact Unlock</strong> — ₹
                 {FEES.contact_owner / 100} to reveal a listing owner&rsquo;s
                 contact details.

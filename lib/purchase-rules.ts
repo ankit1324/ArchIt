@@ -18,6 +18,8 @@ export interface PurchaseRefProperty {
   hasOwner: boolean;
   /** properties.status: 'live' | 'pending' | 'rejected'. */
   status: string | null;
+  /** properties.listing_paid: the ₹50 listing fee is settled (or grandfathered). */
+  listingPaid: boolean;
 }
 
 export interface PurchaseRefContext {
@@ -60,6 +62,18 @@ export function validatePurchaseRef(
       }
       return { ok: true };
 
+    case "listing_fee":
+      if (!value) return { ok: false, error: "property ref required" };
+      // only the lister pays to list their own property
+      if (!ctx.property || ctx.property.userId !== ctx.userId) {
+        return { ok: false, error: "property not found or not yours" };
+      }
+      // paid already, or grandfathered / listed while payments were off
+      if (ctx.property.listingPaid) {
+        return { ok: false, error: "listing fee already paid" };
+      }
+      return { ok: true };
+
     case "contact_owner":
       if (!value) return { ok: false, error: "property ref required" };
       if (!ctx.property) return { ok: false, error: "property not found" };
@@ -86,5 +100,9 @@ export function validatePurchaseRef(
 
 /** Purposes whose ref is a `properties.id`, so create-order knows to fetch the row. */
 export function refIsProperty(purpose: FeePurpose): boolean {
-  return purpose === "featured_property" || purpose === "contact_owner";
+  return (
+    purpose === "featured_property" ||
+    purpose === "contact_owner" ||
+    purpose === "listing_fee"
+  );
 }

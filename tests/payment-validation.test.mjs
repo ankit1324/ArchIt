@@ -8,7 +8,9 @@ import {
   checkPayment,
   FEE_PURPOSES,
   isFeePurpose,
+  isPaid,
   isSamePaymentConflict,
+  PAID_STATUSES,
 } from "../lib/payment-validation.ts";
 // the real fee table, so these assert against shipped prices rather than copies
 import { FEES } from "../lib/fees.ts";
@@ -23,7 +25,8 @@ const PAYMENT = "c7942127-14e3-469a-9e4a-9359a16f903a";
 function payment(overrides = {}) {
   return {
     orderId: ORDER,
-    status: "SUCCESS",
+    status: "OBSERVED_SUCCESS",
+    method: "UPI",
     amountPaise: "5000",
     currency: "INR",
     ...overrides,
@@ -44,6 +47,53 @@ test("accepts a successful payment of the exact fee for every purpose", () => {
   assert.equal(check(payment({ amountPaise: "25000" }), "featured_property"), null);
   assert.equal(check(payment({ amountPaise: "200000" }), "builder_unlock"), null);
   assert.equal(check(payment({ amountPaise: "9900" }), "template_unlock"), null);
+  assert.equal(check(payment({ amountPaise: "5000" }), "listing_fee"), null);
+});
+
+test("accepts RECONCILED over UPI the same as OBSERVED_SUCCESS", () => {
+  assert.equal(check(payment({ status: "RECONCILED" })), null);
+});
+
+test("paid means OBSERVED_SUCCESS or RECONCILED, and only on UPI", () => {
+  assert.deepEqual([...PAID_STATUSES], ["OBSERVED_SUCCESS", "RECONCILED"]);
+  assert.equal(isPaid({ status: "OBSERVED_SUCCESS", method: "UPI" }), true);
+  assert.equal(isPaid({ status: "RECONCILED", method: "UPI" }), true);
+  for (const method of ["MANUAL_UPI", "COD", "CASH_COUNTER", "CARD_COUNTER", "upi", "", undefined]) {
+    assert.equal(isPaid({ status: "OBSERVED_SUCCESS", method }), false, `OBSERVED_SUCCESS + ${method}`);
+    assert.equal(isPaid({ status: "RECONCILED", method }), false, `RECONCILED + ${method}`);
+  }
+  for (const status of ["SUCCESS", "MANUAL_REVIEW", "PROCESSING", "FAILED", undefined]) {
+    assert.equal(isPaid({ status, method: "UPI" }), false, String(status));
+  }
+});
+
+test("SUCCESS is a COD/counter order, not money: never granted, on any method", () => {
+  for (const method of ["COD", "CASH_COUNTER", "CARD_COUNTER", "UPI", "MANUAL_UPI", undefined]) {
+    assert.deepEqual(
+      check(payment({ status: "SUCCESS", method })),
+      { error: "payment not completed", status: 402 },
+      `SUCCESS + ${method}`,
+    );
+  }
+});
+
+test("a paid status on any method but UPI is refused, not deferred", () => {
+  for (const status of ["OBSERVED_SUCCESS", "RECONCILED"]) {
+    for (const method of ["MANUAL_UPI", "COD", "CASH_COUNTER", "CARD_COUNTER", undefined]) {
+      assert.deepEqual(
+        check(payment({ status, method })),
+        { error: "payment not completed", status: 402 },
+        `${status} + ${method}`,
+      );
+    }
+  }
+});
+
+test("MANUAL_REVIEW is held with a 202, never granted", () => {
+  assert.deepEqual(check(payment({ status: "MANUAL_REVIEW" })), {
+    error: "payment under review",
+    status: 202,
+  });
 });
 
 test("rejects a payment completed against a different order", () => {
@@ -77,9 +127,19 @@ test("rejects failed, expired and cancelled sessions outright", () => {
   }
 });
 
-test("never grants on any non-SUCCESS status", () => {
-  // Whatever the status, a non-SUCCESS payment must not return null (= granted).
-  for (const status of ["PROCESSING", "FAILED", "EXPIRED", "CANCELLED", "success", "", undefined]) {
+test("never grants on any unpaid status", () => {
+  // Whatever the status, an unpaid payment must not return null (= granted).
+  for (const status of [
+    "PROCESSING",
+    "FAILED",
+    "EXPIRED",
+    "CANCELLED",
+    "MANUAL_REVIEW",
+    "SUCCESS",
+    "observed_success",
+    "",
+    undefined,
+  ]) {
     assert.notEqual(
       check(payment({ status })),
       null,
@@ -115,6 +175,13 @@ test("rejects a payment in the wrong currency", () => {
     error: "payment currency mismatch",
     status: 400,
   });
+});
+
+test("reports the order mismatch before the paid check", () => {
+  assert.deepEqual(
+    check(payment({ orderId: "builder_unlock_someone_else", status: "SUCCESS", method: "COD" })),
+    { error: "payment does not match order", status: 400 },
+  );
 });
 
 test("reports the order mismatch before the amount mismatch", () => {
@@ -182,7 +249,8 @@ test("tolerates a conflict error with no details", () => {
   assert.equal(isSamePaymentConflict({ message: "duplicate key value" }), false);
 });
 
-test("accepts the four real fee purposes", () => {
+test("accepts the five real fee purposes", () => {
+  assert.equal(isFeePurpose("listing_fee"), true);
   assert.equal(isFeePurpose("contact_owner"), true);
   assert.equal(isFeePurpose("featured_property"), true);
   assert.equal(isFeePurpose("builder_unlock"), true);

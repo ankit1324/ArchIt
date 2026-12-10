@@ -1,8 +1,9 @@
 import { requireAdmin } from "@/lib/admin";
 import { logAdminAction } from "@/lib/admin-audit";
 import { db, listingToRow, type PropertyRow } from "@/lib/db";
-import { validateListingDecision } from "@/lib/moderation";
+import { approvalBlockedReason, validateListingDecision } from "@/lib/moderation";
 import { afterResponse, notifyListingDecision } from "@/lib/notify";
+import { PAYWALL_ENABLED } from "@/lib/paywall";
 import { parseJsonBody } from "@/lib/request";
 import { removeUnreferencedUploads } from "@/lib/storage";
 import { safeImageUrl } from "@/lib/url";
@@ -25,6 +26,27 @@ export async function POST(
 
   const approved = decision.action === "approve";
   const target = approved ? "live" : "rejected";
+
+  // With the paywall on, only a listing whose ₹50 fee is paid may go live.
+  // Reject is never blocked. listing_paid only ever flips false → true, so the
+  // read cannot go stale in the unsafe direction.
+  if (approved && PAYWALL_ENABLED) {
+    const { data: fee, error: feeError } = await db
+      .from("properties")
+      .select("listing_paid")
+      .eq("id", id)
+      .maybeSingle<{ listing_paid: boolean | null }>();
+    if (feeError) {
+      console.error(`POST /api/admin/listings/${id} fee lookup failed:`, feeError.message);
+      return Response.json({ error: "internal error" }, { status: 500 });
+    }
+    if (!fee) return Response.json({ error: "not found" }, { status: 404 });
+    const blocked = approvalBlockedReason({
+      paywallEnabled: PAYWALL_ENABLED,
+      listingPaid: fee.listing_paid,
+    });
+    if (blocked) return Response.json({ error: blocked }, { status: 409 });
+  }
   const { data, error } = await db
     .from("properties")
     .update({

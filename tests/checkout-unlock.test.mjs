@@ -59,7 +59,7 @@ test("payFee ignores the modal closing after onSuccess fires", async () => {
   // the server-side verification is still in flight.
   let closed = false;
   installYoupi((options) => {
-    setTimeout(() => options.onSuccess({ status: "SUCCESS" }), 10);
+    setTimeout(() => options.onSuccess({ status: "OBSERVED_SUCCESS" }), 10);
     setTimeout(() => {
       options.onClose();
       closed = true;
@@ -109,7 +109,7 @@ test("payFee resolves false on expiry and failure", async () => {
 test("payFee treats a 202 (still settling) as not-yet-unlocked, without a failure alert", async () => {
   const alerts = [];
   installYoupi((options) => {
-    setTimeout(() => options.onSuccess({ status: "SUCCESS" }), 10);
+    setTimeout(() => options.onSuccess({ status: "OBSERVED_SUCCESS" }), 10);
   });
   global.window.alert = (msg) => alerts.push(msg);
   installFetch({ verifyStatus: 202 });
@@ -178,5 +178,39 @@ test("payFee alerts and resolves false when the order can't be opened", async ()
     assert.equal(calls.pay.length, 0);
     assert.equal(alerts.length, 1);
     assert.match(alerts[0], /Nothing was charged/);
+  }
+});
+
+test("payFee verifies the payment youpi.js reports as paid, not the one create-order opened", async () => {
+  // "End and restart" inside the checkout opens a new payment on the same order
+  installYoupi((options) => {
+    setTimeout(
+      () =>
+        options.onSuccess({
+          status: "OBSERVED_SUCCESS",
+          payment_id: "11111111-restarted-payment-id",
+        }),
+      10,
+    );
+  });
+  const verifyLog = [];
+  installFetch({ verifyLog });
+
+  const { payFee } = await import("../lib/checkout.ts");
+  assert.equal(await payFee("builder_unlock", "Test unlock"), true);
+  assert.deepEqual(verifyLog, [{ paymentId: "11111111-restarted-payment-id" }]);
+});
+
+test("payFee falls back to the create-order payment id when the callback has none", async () => {
+  for (const result of [{ status: "OBSERVED_SUCCESS" }, { status: "OBSERVED_SUCCESS", payment_id: "" }, undefined]) {
+    installYoupi((options) => {
+      setTimeout(() => options.onSuccess(result), 10);
+    });
+    const verifyLog = [];
+    installFetch({ verifyLog });
+
+    const { payFee } = await import("../lib/checkout.ts");
+    assert.equal(await payFee("builder_unlock", "Test unlock"), true);
+    assert.deepEqual(verifyLog, [{ paymentId: "c7942127-14e3-469a-9e4a-9359a16f903a" }]);
   }
 });

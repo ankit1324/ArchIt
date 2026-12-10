@@ -27,6 +27,8 @@ import AddPropertyForm, {
   type PropertyDraft,
 } from "@/components/AddPropertyForm";
 import { payFee } from "@/lib/checkout";
+import { feeLabel } from "@/lib/fees";
+import { PAYWALL_ENABLED } from "@/lib/paywall";
 import { celebrate, notify } from "@/components/Celebration";
 import BottomSheet from "@/components/BottomSheet";
 import DesignPinCard from "@/components/DesignPinCard";
@@ -506,13 +508,43 @@ export default function FindClient({
       }
       const saved = (await res.json()) as Listing;
 
+      // Listing fee comes first: with the paywall on, an admin cannot approve a
+      // listing until it is paid. Same shape as the boost below: the listing is
+      // saved first so the purchase can be tied to its id, the server flips
+      // `listing_paid` itself on a verified payment, and cancelling keeps the
+      // listing (pending, unpaid) — the dashboard has a Pay button for it.
+      let awaitingFee = false;
+      if (!editing && PAYWALL_ENABLED && saved.listingPaid !== true) {
+        let paidFee = false;
+        try {
+          paidFee = await payFee(
+            "listing_fee",
+            `Listing fee — ${feeLabel("listing_fee")}`,
+            saved.id,
+          );
+          if (paidFee) {
+            const fresh = await fetch(`/api/properties/${saved.id}`);
+            if (fresh.ok) Object.assign(saved, await fresh.json());
+          }
+        } catch {
+          paidFee = false;
+        }
+        if (!paidFee) {
+          awaitingFee = true;
+          notify(
+            `Pay ${feeLabel("listing_fee")} from your dashboard to send it for review.`,
+          );
+        }
+      }
+
       // Featured boost is a paid add-on (₹250). The listing is saved first so
       // the purchase can be tied to its id; on a verified payment the server
       // flips `featured` itself (lib/purchases.ts applyEntitlement), so we only
       // need to re-read the listing. Cancelling leaves a normal, unfeatured
       // listing — nothing is lost. The listing already exists server-side at
       // this point, so a checkout failure must not lose it from the UI either.
-      if (!editing && d.featured && !saved.featured) {
+      // (skipped while the listing fee is outstanding: pay that first)
+      if (!editing && d.featured && !saved.featured && !awaitingFee) {
         try {
           const paid = await payFee(
             "featured_property",
@@ -543,13 +575,16 @@ export default function FindClient({
       mapRef.current?.flyTo({ center: saved.coords, zoom: 16.4, duration: motionDuration(1600) });
       // new listings, and edits to an approved listing's text/photos/contact,
       // wait for review (the server says so via `status`)
-      celebrate(
-        saved.status !== "pending"
-          ? "Listing updated!"
-          : editing
-            ? "Listing updated — it\u2019s back in review before it shows on the map."
-            : "Listing submitted — it\u2019ll appear on the map once it\u2019s reviewed.",
-      );
+      // (an unpaid listing already got its own message above)
+      if (!awaitingFee) {
+        celebrate(
+          saved.status !== "pending"
+            ? "Listing updated!"
+            : editing
+              ? "Listing updated — it\u2019s back in review before it shows on the map."
+              : "Listing submitted — it\u2019ll appear on the map once it\u2019s reviewed.",
+        );
+      }
     } catch {
       // network failure / aborted upload / JSON parse error
       notify("Could not save the listing. Check your connection and try again.", {

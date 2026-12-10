@@ -19,9 +19,14 @@ const createOrder = createOrderHandler({
   lookupProperty: (id) =>
     db
       .from("properties")
-      .select("user_id, owner, status")
+      .select("user_id, owner, status, listing_paid")
       .eq("id", id)
-      .maybeSingle<{ user_id: string | null; owner: string | null; status: string | null }>(),
+      .maybeSingle<{
+        user_id: string | null;
+        owner: string | null;
+        status: string | null;
+        listing_paid: boolean | null;
+      }>(),
   isPaidTemplateKey: (key) => TEMPLATE_KEYS.has(key) && isPaidTemplate(key),
   hasPurchase,
   createPayment,

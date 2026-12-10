@@ -58,6 +58,38 @@ test("unknown or missing status never claims the listing is public", () => {
   }
 });
 
+test("an unpaid in-review listing shows the fee and needs a Pay button", () => {
+  const v = listingStatusView("pending", null, "₹50");
+  assert.equal(v.label, "Awaiting ₹50 listing fee");
+  assert.equal(v.tone, "review");
+  assert.equal(v.needsFee, true);
+  assert.equal(v.isPublic, false);
+  assert.match(v.help, /₹50/);
+});
+
+test("the fee line comes from the caller, so no amount is hard-coded here", () => {
+  assert.equal(listingStatusView("pending", null, "₹75").label, "Awaiting ₹75 listing fee");
+  assert.ok(!/₹\d/.test(readFileSync(new URL("../app/(app)/dashboard/listing-status.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "")), "no rupee amount in code");
+});
+
+test("without a fee to pay, in-review and the other states never ask for one", () => {
+  for (const fee of [undefined, null, ""]) {
+    assert.equal(listingStatusView("pending", null, fee).label, "In review");
+    assert.equal(listingStatusView("pending", null, fee).needsFee, false);
+  }
+  // a live or rejected listing is never "awaiting" the fee, even if one is passed
+  for (const status of ["live", "rejected"]) {
+    const v = listingStatusView(status, "note", "₹50");
+    assert.equal(v.needsFee, false, status);
+    assert.doesNotMatch(v.label, /Awaiting/, status);
+  }
+});
+
+test("my listings carry listing_paid from the database, for the owner's rows only", () => {
+  assert.match(meSrc, /listing_paid/);
+  assert.match(meSrc, /listingPaid: r\.listing_paid === true/);
+});
+
 test("links encode the id", () => {
   assert.equal(listingMapHref("abc-123"), "/find?property=abc-123");
   assert.equal(listingPublicHref("abc-123"), "/property/abc-123");
