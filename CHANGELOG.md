@@ -12,6 +12,30 @@ each. Some history predating the branch ruleset came in as merge commits.
 
 ### Added
 
+- **₹50 listing fee** (`listing_fee`). With the paywall on, a new listing is
+  paid for after it is saved, and an admin cannot approve it until it is
+  (`properties.listing_paid`, migration `20261210120000`). Existing listings,
+  and listings made while payments are off, stay free. The dashboard has a
+  Pay button for an unpaid listing; `/admin` marks it Unpaid.
+- `NEXT_PUBLIC_PAYWALL_ENABLED` switches every paid feature on (exactly
+  `"true"`) without a code change; it takes effect on the next deployment.
+- `YOUPI_MERCHANT_KEY`: the merchant API key sent as `X-Merchant-Key`.
+  `YOUPI_WEBHOOK_SECRET` now only verifies webhook signatures.
+
+### Fixed
+
+- **Payments follow YouPI-PG's current protocol.** A purchase is granted only
+  when the gateway reports `OBSERVED_SUCCESS` or `RECONCILED` for a UPI
+  payment. `SUCCESS` (now a COD or counter order with no money received),
+  `MANUAL_REVIEW` (paged for a person) and other methods never grant.
+  Before this, a paid UPI buyer would have got nothing.
+- A payment restarted inside the YouPI checkout (new payment id, same order)
+  is found by its order and recorded; the order row follows the paid payment
+  so the reconciler can still recover it.
+- The webhook closes FAILED / EXPIRED / CANCELLED orders right away instead of
+  waiting for the daily reconcile.
+- `POST /api/ai-photos` needs the builder unlock while the paywall is on.
+
 - **Explicit Postgres grants** for every table and `rate_limit_hit()`
   (`20261028120000`), ahead of Supabase ending automatic grants on new `public`
   tables on 2026-10-30. `tests/migrations.test.mjs` fails any future table

@@ -19,6 +19,7 @@ export const ORDER_DESCRIPTIONS: Record<FeePurpose, string> = {
   featured_property: "Featured listing boost",
   builder_unlock: "3D Builder — full access",
   template_unlock: "Floor-plan template",
+  listing_fee: "Property listing fee",
 };
 
 export const MAX_ORDER_REF = 64;
@@ -72,9 +73,14 @@ export interface PaymentOrderRow {
 export interface CreateOrderDeps {
   /** lib/paywall.ts PAYWALL_ENABLED, injected so both states are testable. */
   paywallEnabled: boolean;
-  /** The `properties` row for a property ref (featured_property / contact_owner). */
+  /** The `properties` row for a property ref (featured_property / contact_owner / listing_fee). */
   lookupProperty(id: string): PromiseLike<{
-    data: { user_id: string | null; owner: string | null; status: string | null } | null;
+    data: {
+      user_id: string | null;
+      owner: string | null;
+      status: string | null;
+      listing_paid: boolean | null;
+    } | null;
     error: DbError | null;
   }>;
   /** TEMPLATE_KEYS.has(key) && isPaidTemplate(key). */
@@ -149,6 +155,7 @@ export function createOrderHandler(deps: CreateOrderDeps) {
           userId: data.user_id,
           hasOwner: Boolean(data.owner?.trim()),
           status: data.status,
+          listingPaid: data.listing_paid === true,
         };
       }
     }

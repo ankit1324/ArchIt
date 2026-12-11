@@ -2,12 +2,12 @@ import { reportIncident } from "@/lib/alert";
 import { isCronRequest } from "@/lib/cron-auth";
 import { db } from "@/lib/db";
 import { applyEntitlement, recordPurchase } from "@/lib/purchases";
-import { createReconciler, type OpenOrder } from "@/lib/reconcile";
+import { createReconciler, type FlagPurpose, type OpenOrder } from "@/lib/reconcile";
 import { fetchPayment } from "@/lib/youpi";
 
 /**
- * The sweep loops for up to RECONCILE_BUDGET_MS (45s); give the function room
- * to finish the featured repair and answer. Vercel Hobby crons run once a
+ * The sweep loops for up to RECONCILE_BUDGET_MS; give the function room
+ * to finish the flag repairs and answer. Vercel Hobby crons run once a
  * day, so throughput comes from looping, not from a tighter schedule.
  */
 export const maxDuration = 60;
@@ -15,19 +15,19 @@ export const maxDuration = 60;
 /** PostgREST caps a response at 1000 rows by default; page past it. */
 const PAGE = 1000;
 
-type FeaturedRow = { user_id: string; ref: string | null };
+type FlagRow = { user_id: string; ref: string | null };
 
-/** Every featured_property purchase, paged so the scan isn't silently capped. */
-async function listFeaturedPurchases() {
-  const rows: FeaturedRow[] = [];
+/** Every purchase of this purpose, paged so the scan isn't silently capped. */
+async function listFlagPurchases(purpose: FlagPurpose) {
+  const rows: FlagRow[] = [];
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await db
       .from("purchases")
       .select("user_id, ref")
-      .eq("purpose", "featured_property")
+      .eq("purpose", purpose)
       .order("id", { ascending: true })
       .range(from, from + PAGE - 1)
-      .overrideTypes<FeaturedRow[], { merge: false }>();
+      .overrideTypes<FlagRow[], { merge: false }>();
     if (error) return { data: null, error };
     rows.push(...(data ?? []));
     if (!data || data.length < PAGE) return { data: rows, error: null };
@@ -37,7 +37,7 @@ async function listFeaturedPurchases() {
 /**
  * The live wiring of lib/reconcile.ts (logic and tests live there): Supabase
  * for payment_orders / purchases / properties, YouPI for the payment status,
- * lib/purchases.ts for recording and the featured grant.
+ * lib/purchases.ts for recording and the featured / listing-fee grants.
  */
 const { reconcile } = createReconciler({
   now: () => Date.now(),
@@ -75,13 +75,13 @@ const { reconcile } = createReconciler({
   recordPurchase: (paymentId) => recordPurchase(paymentId, null, { poll: false }),
   markOrder: (orderId, patch) => db.from("payment_orders").update(patch).eq("order_id", orderId),
   report: reportIncident,
-  listFeaturedPurchases,
-  listUnfeatured: (ids) =>
+  listFlagPurchases,
+  listUnflagged: (purpose, ids) =>
     db
       .from("properties")
       .select("id, user_id")
       .in("id", ids)
-      .eq("featured", false)
+      .eq(purpose === "featured_property" ? "featured" : "listing_paid", false)
       .overrideTypes<{ id: string; user_id: string | null }[], { merge: false }>(),
   applyEntitlement,
 });

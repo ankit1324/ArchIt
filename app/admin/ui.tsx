@@ -112,6 +112,8 @@ const STATUS_TONE: Record<string, string> = {
   pending: "border-clay bg-clay/30 text-ink",
   rejected: "border-accent/60 text-accent-deep",
   banned: "border-accent/60 text-accent-deep",
+  // ₹50 listing fee outstanding: cannot be approved while the paywall is on
+  unpaid: "border-accent/60 bg-accent/5 text-accent-deep",
   admin: "border-forest bg-forest text-paper",
 };
 

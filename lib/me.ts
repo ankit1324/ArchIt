@@ -36,6 +36,8 @@ export interface MyListing {
   status: string;
   /** admin's note from the last review; the UI shows it only when rejected */
   reviewNote: string | null;
+  /** the ₹50 listing fee is settled (or the listing predates it / was free) */
+  listingPaid: boolean;
   createdAt: string | null;
 }
 
@@ -61,6 +63,7 @@ interface Row {
   price: number | string | null;
   type: string | null;
   status: string | null;
+  listing_paid: boolean | null;
   review_note: string | null;
   created_at: string | null;
 }
@@ -82,7 +85,7 @@ export async function getMySummary(userId: string | null | undefined): Promise<M
     const [listingsRes, designsRes, aiPhotosRes] = await Promise.all([
       db
         .from("properties")
-        .select("id, building_name, address, city, price, type, status, review_note, created_at", {
+        .select("id, building_name, address, city, price, type, status, listing_paid, review_note, created_at", {
           count: "exact",
         })
         .eq("user_id", userId)
@@ -113,6 +116,7 @@ export async function getMySummary(userId: string | null | undefined): Promise<M
         type: r.type ?? "sale",
         status: r.status ?? "pending",
         reviewNote: r.review_note,
+        listingPaid: r.listing_paid === true,
         createdAt: r.created_at,
       })),
       listingsTotal: listingsRes.count ?? rows.length,

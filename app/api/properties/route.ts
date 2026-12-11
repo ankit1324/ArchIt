@@ -2,6 +2,7 @@ import { auth } from "@clerk/nextjs/server";
 import { db, designAttachCheck, listingToRow, OWNED_COLUMNS, type PropertyRow } from "@/lib/db";
 import { validateListingWrite } from "@/lib/listing-presentation";
 import { parseBBox, parseCursor, parseLimit } from "@/lib/listing-query";
+import { PAYWALL_ENABLED } from "@/lib/paywall";
 import { listProperties, presentListings } from "@/lib/properties";
 import { checkRateLimit, ipKey, rateLimitedResponse } from "@/lib/rate-limit";
 import { parseJsonBody } from "@/lib/request";
@@ -63,6 +64,9 @@ export async function POST(request: Request) {
   // featured is a paid boost (₹250 featured_property): never trusted from the
   // body. It starts false and is flipped server-side once a purchase with
   // ref = this listing's id is recorded (lib/purchases.ts applyEntitlement).
+  // listing_paid is the ₹50 listing fee (listing_fee): server-decided too. With
+  // the paywall off, listing is free and stays free for that row; with it on,
+  // the row starts unpaid and the listing_fee purchase flips it.
   // New listings (showcase ones included) wait in the admin queue (/admin)
   // until approved.
   const { data, error } = await db
@@ -73,6 +77,7 @@ export async function POST(request: Request) {
       default_view: v.defaultView,
       user_id: userId,
       featured: false,
+      listing_paid: !PAYWALL_ENABLED,
       status: "pending",
     })
     .select(OWNED_COLUMNS)

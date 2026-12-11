@@ -109,6 +109,7 @@ is no path from the browser to the database, which is why RLS can stay deny-all.
 [`lib/fees.ts`](lib/fees.ts) is the single source of truth, in paise:
 
 ```ts
+listing_fee:       5000   // ₹50   — one-time per listing, needed before an admin can approve it
 contact_owner:     5000   // ₹50   — unlock owner contact details
 featured_property: 25000  // ₹250  — one-time boost per listing
 builder_unlock:    200000 // ₹2000 — one-time per user, full builder suite
@@ -117,7 +118,13 @@ template_unlock:   9900   // ₹99   — one-time per template
 
 A tampered request body cannot buy a ₹2000 unlock for ₹1, because the amount is
 never in the body to begin with. Entitlements are derived from the purchase ledger
-rather than trusted from the client — including whether a listing is `featured`.
+rather than trusted from the client — including whether a listing is `featured` or
+has its listing fee paid (`listing_paid`).
+
+Only real UPI money grants anything: the payment must be `OBSERVED_SUCCESS` or
+`RECONCILED` with method `UPI`. In YouPI-PG, `SUCCESS` means a COD or counter order
+with no money received, and `MANUAL_REVIEW` is held for a person, so neither ever
+unlocks. All paid features sit behind `NEXT_PUBLIC_PAYWALL_ENABLED` (off by default).
 
 ```mermaid
 sequenceDiagram
@@ -140,7 +147,7 @@ sequenceDiagram
     C->>V: POST paymentId
     V->>G: GET payment with X-Merchant-Key
     Note over V: metadata only comes back with the merchant key
-    V->>V: status SUCCESS, amount, currency, order all checked
+    V->>V: UPI + OBSERVED_SUCCESS/RECONCILED, amount, currency, order all checked
     V->>L: record purchase, server-side only
     V-->>C: verified
     G-.->>L: signed webhook records it too if the tab closed
@@ -192,7 +199,9 @@ Open [http://localhost:3000](http://localhost:3000).
 | `YOUPI_API_URL` | YouPI-PG payment API base, server-only |
 | `NEXT_PUBLIC_YOUPI_PORTAL_URL` | Checkout portal that serves `youpi.js` and the iframe; defaults to the API URL |
 | `YOUPI_MERCHANT_ID` | Merchant UUID (optional if the gateway has a single default merchant) |
-| `YOUPI_WEBHOOK_SECRET` | Signs webhooks; also sent as `X-Merchant-Key` so payment lookups include metadata |
+| `YOUPI_MERCHANT_KEY` | Merchant API key, sent as `X-Merchant-Key` to create payments and read them back with metadata |
+| `YOUPI_WEBHOOK_SECRET` | HMAC key for incoming webhooks only; never sent to the gateway |
+| `NEXT_PUBLIC_PAYWALL_ENABLED` | Exactly `true` turns paid features on; anything else (the default) keeps everything free. Inlined at build time, so changing it needs a redeploy |
 | `CRON_SECRET` | Authorizes `/api/keepalive` and `/api/cron/reconcile`; both 401 without it |
 | `SENTRY_DSN` | Error tracking for money incidents (optional) |
 | `ALERT_WEBHOOK_URL` | Slack or Discord incoming webhook pinged on every incident (optional) |

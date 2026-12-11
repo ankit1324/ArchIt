@@ -130,3 +130,79 @@ test("no migration grants to anon or authenticated, or creates a policy on a pub
   }
   assert.deepEqual(leaks, []);
 });
+
+// --- 20261210120000_listing_fee.sql -------------------------------------------
+
+const listingFee = migrations.find((m) => m.file === "20261210120000_listing_fee.sql");
+
+test("the listing-fee migration exists and sorts after every earlier migration", () => {
+  assert.ok(listingFee, "20261210120000_listing_fee.sql is present");
+  assert.equal(listingFee.index, migrations.length - 1, "it is the newest migration");
+});
+
+test("listing_fee adds properties.listing_paid, not null default true, with no backfill", () => {
+  // default true grandfathers every existing row without an UPDATE, and keeps
+  // a listing inserted by the previous app version (which does not know the
+  // column) free during the window between migration and deploy
+  assert.match(
+    listingFee.sql,
+    /alter table properties add column if not exists listing_paid boolean not null default true/,
+  );
+  assert.doesNotMatch(listingFee.sql, /update properties/);
+});
+
+test("listing_fee validates both purpose CHECKs best-effort, never aborting on old rows", () => {
+  for (const constraint of ["purchases_purpose_chk", "payment_orders_purpose_chk"]) {
+    const validate = listingFee.sql.indexOf(`validate constraint ${constraint}`);
+    assert.ok(validate !== -1, `${constraint} is validated`);
+    const handler = listingFee.sql.indexOf("exception when check_violation", validate);
+    const nextValidate = listingFee.sql.indexOf("validate constraint", validate + 1);
+    assert.ok(
+      handler !== -1 && (nextValidate === -1 || handler < nextValidate),
+      `${constraint} validation catches check_violation`,
+    );
+  }
+});
+
+test("listing_fee joins both purpose CHECKs and purchases keeps add_property", () => {
+  for (const [table, constraint, keepsRetired] of [
+    ["purchases", "purchases_purpose_chk", true],
+    ["payment_orders", "payment_orders_purpose_chk", false],
+  ]) {
+    const re = new RegExp(`alter table ${table} add constraint ${constraint} check \\( purpose in \\(([^)]*)\\)`);
+    const m = listingFee.sql.match(re);
+    assert.ok(m, `${constraint} is re-created`);
+    const set = m[1].match(/'([a-z_]+)'/g).map((x) => x.replace(/'/g, ""));
+    for (const p of ["contact_owner", "featured_property", "builder_unlock", "template_unlock", "listing_fee"]) {
+      assert.ok(set.includes(p), `${constraint} allows ${p}`);
+    }
+    assert.equal(set.includes("add_property"), keepsRetired, `${constraint} and add_property`);
+    // each is dropped first and only when the current definition lacks listing_fee
+    assert.match(listingFee.sql, new RegExp(`drop constraint if exists ${constraint}`));
+    assert.match(listingFee.sql, new RegExp(`conname = '${constraint}' and pg_get_constraintdef\\(oid\\) like '%listing_fee%'`));
+  }
+});
+
+test("listing_fee adds a partial unique index so one listing is paid for once", () => {
+  assert.match(
+    listingFee.sql,
+    /create unique index if not exists purchases_listing_ref on purchases \(user_id, purpose, ref\) where purpose = 'listing_fee'/,
+  );
+});
+
+test("the listing-fee migration is additive: no drops of tables or columns, no policies or grants", () => {
+  assert.doesNotMatch(listingFee.sql, /drop (table|column|index)|truncate|delete from/);
+  assert.doesNotMatch(listingFee.sql, /create policy|\bgrant\b/);
+});
+
+test("every ledger purpose the app can write is allowed by the final purchases CHECK", () => {
+  // the last migration that defines purchases_purpose_chk wins
+  const last = [...migrations].reverse().find((m) => /add constraint purchases_purpose_chk/.test(m.sql));
+  const set = last.sql
+    .match(/add constraint purchases_purpose_chk check \( purpose in \(([^)]*)\)/)[1]
+    .match(/'([a-z_]+)'/g)
+    .map((x) => x.replace(/'/g, ""));
+  for (const purpose of ["contact_owner", "featured_property", "builder_unlock", "template_unlock", "listing_fee"]) {
+    assert.ok(set.includes(purpose), purpose);
+  }
+});

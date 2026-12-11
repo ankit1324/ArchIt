@@ -22,6 +22,7 @@ export const FEE_PURPOSES = [
   "featured_property",
   "builder_unlock",
   "template_unlock",
+  "listing_fee",
 ] as const satisfies readonly FeePurpose[];
 
 type UnlistedPurpose = Exclude<FeePurpose, (typeof FEE_PURPOSES)[number]>;
@@ -40,13 +41,40 @@ export function isFeePurpose(value: string): value is FeePurpose {
  */
 export const PENDING_STATUSES = ["INITIATED", "ACTIVE", "QUEUED", "PROCESSING"] as const;
 
+/**
+ * Statuses that mean the money arrived over UPI: OBSERVED_SUCCESS (the observer
+ * saw the bank alert) and RECONCILED (matched to a bank statement). Never
+ * SUCCESS: in current YouPI-PG that is a COD or counter order placed, with no
+ * money received. Same crediting rule Cuewell runs live.
+ */
+export const PAID_STATUSES = ["OBSERVED_SUCCESS", "RECONCILED"] as const;
+
+/** The only payment method Archit opens, so the only one that can grant. */
+export const PAID_METHOD = "UPI";
+
+/** A payment held for a person to check; neither paid nor failed. */
+export const MANUAL_REVIEW_STATUS = "MANUAL_REVIEW";
+
 /** Minimal shape of a fetched YouPI payment that we actually gate on. */
 export interface FetchedPayment {
   orderId?: string | null;
   status?: string;
+  /** UPI | MANUAL_UPI | COD | CASH_COUNTER | CARD_COUNTER */
+  method?: string;
   /** Paise; the gateway returns it as a string. */
   amountPaise?: string | number;
   currency?: string;
+}
+
+/**
+ * Did real UPI money arrive? Both halves are required: a paid status on
+ * another method (or SUCCESS on any method) is not a UPI payment.
+ */
+export function isPaid(p: { status?: string; method?: string }): boolean {
+  return (
+    (PAID_STATUSES as readonly string[]).includes(p.status ?? "") &&
+    p.method === PAID_METHOD
+  );
 }
 
 export type PurchaseFailure = { error: string; status: number };
@@ -76,7 +104,7 @@ export function checkPayment(
     );
     return { error: "payment does not match order", status: 400 };
   }
-  if (payment.status !== "SUCCESS") {
+  if (!isPaid(payment)) {
     // A live session mid-verification is not a failure: the webhook will finish
     // it. 202 keeps the client from showing a scary "could not be confirmed"
     // alert (and from paying a second time) for money that is about to settle.
@@ -87,8 +115,26 @@ export function checkPayment(
       );
       return { error: "payment processing", status: 202 };
     }
+    // Held for a person to check in the YouPI admin. Never granted here, but a
+    // 202 so the browser says "being confirmed" instead of "failed".
+    if (payment.status === MANUAL_REVIEW_STATUS) {
+      console.warn(`Payment ${paymentId} is under manual review — not granting ${purpose}`);
+      return { error: "payment under review", status: 202 };
+    }
+    if (
+      payment.status === "SUCCESS" ||
+      (PAID_STATUSES as readonly string[]).includes(payment.status ?? "")
+    ) {
+      // Archit only ever opens UPI payments, so a COD/counter order or a
+      // paid status on another method is never legitimate. Loud on purpose.
+      console.error(
+        `Payment ${paymentId} is "${payment.status}" via ${payment.method ?? "unknown method"}, ` +
+          `not a UPI payment — not granting ${purpose}`,
+      );
+      return { error: "payment not completed", status: 402 };
+    }
     console.error(
-      `Payment ${paymentId} is "${payment.status}", not SUCCESS — not granting ${purpose}`,
+      `Payment ${paymentId} is "${payment.status}", not paid — not granting ${purpose}`,
     );
     return { error: "payment not completed", status: 402 };
   }
