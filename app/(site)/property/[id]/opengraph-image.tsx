@@ -1,5 +1,6 @@
 import { ImageResponse } from "next/og";
 import sharp from "sharp";
+import { PAYWALL_ENABLED } from "@/lib/paywall";
 import { cityName, getPublicListing, type PublicListing } from "@/lib/public-listings";
 import { formatPrice } from "@/lib/types";
 import { thumbnailUrl } from "@/lib/url";
@@ -94,7 +95,9 @@ function Fallback() {
         Find your next home on a 3D map.
       </div>
       <div style={{ display: "flex", fontSize: 30, color: INK_SOFT }}>
-        Browse listings across India — list your own property free.
+        {PAYWALL_ENABLED
+          ? "Browse listings across India — list your own property."
+          : "Browse listings across India — list your own property free."}
       </div>
     </div>
   );

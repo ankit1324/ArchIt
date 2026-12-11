@@ -1,5 +1,8 @@
 import Link from "next/link";
+import { feeLabel } from "@/lib/fees";
 import type { MeSummary, MyListing } from "@/lib/me";
+import { PAYWALL_ENABLED } from "@/lib/paywall";
+import PayListingFee from "./PayListingFee";
 import {
   aiPhotoAlt,
   aiPhotosView,
@@ -52,7 +55,13 @@ function StatusBadge({ tone, label }: { tone: ListingTone; label: string }) {
 }
 
 function ListingRow({ l }: { l: MyListing }) {
-  const view = listingStatusView(l.status, l.reviewNote);
+  // only with the paywall on, and only until the fee is paid: the server
+  // refuses to approve an unpaid listing, so it would otherwise wait forever
+  const view = listingStatusView(
+    l.status,
+    l.reviewNote,
+    PAYWALL_ENABLED && !l.listingPaid ? feeLabel("listing_fee") : null,
+  );
   const where = [l.buildingName ? l.address : null, l.city].filter(Boolean).join(", ");
   return (
     <li className="flex flex-col gap-2.5 py-5 first:pt-0 last:pb-0 sm:grid sm:grid-cols-[1fr_auto] sm:gap-x-8">
@@ -68,6 +77,11 @@ function ListingRow({ l }: { l: MyListing }) {
             <span className="font-bold">Reviewer&apos;s note: </span>
             {view.note}
           </p>
+        )}
+        {view.needsFee && (
+          <div className="mt-3">
+            <PayListingFee id={l.id} className={`${ACTION} disabled:opacity-60`} />
+          </div>
         )}
         <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1">
           <Link href={listingMapHref(l.id)} className={TEXT_LINK}>
@@ -226,7 +240,10 @@ export default function MyStuff({ me }: { me: MeSummary }) {
             ) : listingsError ? (
               <LoadError />
             ) : (
-              <EmptyState href="/find" cta="List your first property — free">
+              <EmptyState
+                href="/find"
+                cta={`List your first property — ${PAYWALL_ENABLED ? feeLabel("listing_fee") : "free"}`}
+              >
                 You haven&apos;t listed anything yet. Drop a pin on the 3D map, add photos and a
                 price — we review each listing before it goes live, and you&apos;ll see its status
                 right here.

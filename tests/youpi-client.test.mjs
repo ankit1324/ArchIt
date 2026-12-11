@@ -12,7 +12,8 @@ import {
 
 const ENV = {
   YOUPI_API_URL: "https://pay.example.test//",
-  YOUPI_WEBHOOK_SECRET: "whsec_merchant_key",
+  YOUPI_MERCHANT_KEY: "test-merchant-key",
+  YOUPI_WEBHOOK_SECRET: "test-webhook-secret",
   YOUPI_MERCHANT_ID: "3f0c2a8e-merchant",
 };
 
@@ -61,7 +62,7 @@ test("createPayment posts the order in rupees with merchant and idempotency head
   assert.equal(init.cache, "no-store");
   assert.deepEqual(init.headers, {
     "Content-Type": "application/json",
-    "X-Merchant-Key": "whsec_merchant_key",
+    "X-Merchant-Key": "test-merchant-key",
     "X-Merchant-Id": "3f0c2a8e-merchant",
     "Idempotency-Key": ORDER.orderId,
   });
@@ -89,7 +90,7 @@ test("fetchPayment reads the payment back with the merchant key, id encoded", as
   assert.equal(url, "https://pay.example.test/api/v1/payments/pay%2F1%20%3Fx");
   assert.equal(init.method, undefined, "a GET");
   assert.equal(init.cache, "no-store");
-  assert.equal(init.headers["X-Merchant-Key"], "whsec_merchant_key");
+  assert.equal(init.headers["X-Merchant-Key"], "test-merchant-key");
   assert.equal(init.headers["X-Merchant-Id"], "3f0c2a8e-merchant");
 });
 
@@ -97,16 +98,47 @@ test("X-Merchant-Id is left out when no merchant id is configured", async () => 
   const { fetchPayment, calls } = harness({ env: { ...ENV, YOUPI_MERCHANT_ID: undefined } });
   await fetchPayment("pay_1");
   assert.equal("X-Merchant-Id" in calls[0].init.headers, false);
-  assert.equal(calls[0].init.headers["X-Merchant-Key"], "whsec_merchant_key");
+  assert.equal(calls[0].init.headers["X-Merchant-Key"], "test-merchant-key");
 });
 
 test("missing API URL or merchant key throws before any request", async () => {
-  for (const missing of ["YOUPI_API_URL", "YOUPI_WEBHOOK_SECRET"]) {
+  for (const missing of ["YOUPI_API_URL", "YOUPI_MERCHANT_KEY"]) {
     const { fetchPayment, createPayment, calls } = harness({ env: { ...ENV, [missing]: "" } });
     await assert.rejects(fetchPayment("pay_1"), new RegExp(`${missing} unset`));
     await assert.rejects(createPayment(ORDER), new RegExp(`${missing} unset`));
     assert.equal(calls.length, 0);
   }
+});
+
+test("X-Merchant-Key is the merchant key; the webhook secret is never sent", async () => {
+  const { createPayment, fetchPayment, calls } = harness();
+  await createPayment(ORDER);
+  await fetchPayment("pay_1");
+  for (const { init } of calls) {
+    assert.equal(init.headers["X-Merchant-Key"], ENV.YOUPI_MERCHANT_KEY);
+    assert.ok(
+      !Object.values(init.headers).includes(ENV.YOUPI_WEBHOOK_SECRET),
+      "no header carries the webhook secret",
+    );
+  }
+});
+
+test("the merchant key is required even when only a webhook secret is configured", async () => {
+  const { fetchPayment, createPayment, calls } = harness({
+    env: { ...ENV, YOUPI_MERCHANT_KEY: undefined },
+  });
+  await assert.rejects(fetchPayment("pay_1"), /YOUPI_MERCHANT_KEY unset/);
+  await assert.rejects(createPayment(ORDER), /YOUPI_MERCHANT_KEY unset/);
+  assert.equal(calls.length, 0, "the webhook secret is not a stand-in");
+});
+
+test("a payment read back carries its method", async () => {
+  const { fetchPayment } = harness({
+    respond: () => Response.json({ ...PAYMENT, status: "OBSERVED_SUCCESS", method: "UPI" }),
+  });
+  const p = await fetchPayment("pay_1");
+  assert.equal(p.method, "UPI");
+  assert.equal(p.status, "OBSERVED_SUCCESS");
 });
 
 test("a gateway error becomes a YoupiError carrying its status and body message", async () => {

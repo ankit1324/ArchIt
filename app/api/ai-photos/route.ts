@@ -12,6 +12,7 @@ import {
 import { buildRenderPrompt } from "@/lib/ai-render/prompt";
 import { MAX_IMAGE_BYTES, parseRenderRequest } from "@/lib/ai-render/request";
 import { db } from "@/lib/db";
+import { builderUnlockError } from "@/lib/entitlements";
 import { afterResponse, notifyAiPhotoRequested } from "@/lib/notify";
 import { sanitizeImage } from "@/lib/image-sanitize";
 import { readBodyCapped } from "@/lib/request";
@@ -53,6 +54,15 @@ export async function GET() {
 export async function POST(request: Request) {
   const { userId } = await auth();
   if (!userId) return fail(401, "unauthorized", "Sign in to request an AI photo.");
+  // The AI photo is a builder-suite feature (it is offered from inside the
+  // builder), and each one costs an admin's time. With the paywall on it needs
+  // the builder unlock like the designs routes do, not just a UI that hides it.
+  const locked = await builderUnlockError(userId);
+  if (locked) {
+    return locked.status === 402
+      ? fail(402, "locked", "Unlock the builder to ask for an AI photo.")
+      : fail(500, "internal", "Could not send your request. Try again.");
+  }
 
   const raw = await readBodyCapped(request, MAX_BODY_BYTES);
   if (!raw) return fail(413, "too_large", "That picture is too large.");

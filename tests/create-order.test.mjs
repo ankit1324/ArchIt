@@ -22,7 +22,7 @@ class FakeGatewayError extends Error {
 /** A handler wired to in-memory fakes; `calls` records every side effect. */
 function harness({
   paywallEnabled = true,
-  property = { user_id: OTHER, owner: "+91 98765 43210", status: "live" },
+  property = { user_id: OTHER, owner: "+91 98765 43210", status: "live", listing_paid: true },
   propertyError = null,
   owned = { ok: true, granted: false },
   payment = { paymentId: "pay_1", orderId: "ord_1", checkoutUrl: "https://pay.test/checkout/pay_1" },
@@ -246,4 +246,60 @@ test("missing checkoutUrl or paymentId: 502 and nothing logged", async () => {
     assert.deepEqual(res, { status: 502, body: { error: "order creation failed" } });
     assert.equal(h.calls.logs.length, 0);
   }
+});
+
+// --- listing_fee -------------------------------------------------------------
+
+test("listing_fee: the lister's own unpaid listing opens a ₹50 session tied to it", async () => {
+  const h = harness({ property: { user_id: USER, owner: null, status: "pending", listing_paid: false } });
+  const res = await h.createOrder(USER, { purpose: "listing_fee", ref: "p1" });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.amount, 5000);
+  assert.equal(res.body.amount, FEES.listing_fee);
+  assert.deepEqual(h.calls.lookups, ["p1"], "the listing row is looked up");
+  assert.equal(h.calls.payments[0].amountPaise, FEES.listing_fee);
+  assert.deepEqual(h.calls.payments[0].metadata, { purpose: "listing_fee", userId: USER, ref: "p1" });
+  assert.match(h.calls.payments[0].description, /Property listing fee \(₹50\)/);
+  assert.equal(h.calls.logs[0].purpose, "listing_fee");
+  assert.equal(h.calls.logs[0].ref, "p1");
+});
+
+test("listing_fee: refused (400) for a missing ref, another user's listing and a paid one", async () => {
+  const cases = [
+    [{ user_id: USER, owner: null, status: "pending", listing_paid: false }, "", "property ref required"],
+    [null, "p1", "property not found or not yours"],
+    [{ user_id: OTHER, owner: null, status: "pending", listing_paid: false }, "p1", "property not found or not yours"],
+    [{ user_id: USER, owner: null, status: "pending", listing_paid: true }, "p1", "listing fee already paid"],
+    // a row from before the column existed reads null: not paid, so sellable
+  ];
+  for (const [property, ref, error] of cases) {
+    const h = harness({ property });
+    assert.deepEqual(await h.createOrder(USER, { purpose: "listing_fee", ref }), {
+      status: 400,
+      body: { error },
+    });
+    assert.equal(h.calls.payments.length, 0);
+  }
+  const unknown = harness({ property: { user_id: USER, owner: null, status: "pending", listing_paid: null } });
+  assert.equal((await unknown.createOrder(USER, { purpose: "listing_fee", ref: "p1" })).status, 200);
+});
+
+test("listing_fee: an already-recorded fee is a 409, not a second session", async () => {
+  const h = harness({
+    property: { user_id: USER, owner: null, status: "pending", listing_paid: false },
+    owned: { ok: true, granted: true },
+  });
+  assert.deepEqual(await h.createOrder(USER, { purpose: "listing_fee", ref: "p1" }), {
+    status: 409,
+    body: { error: "already purchased" },
+  });
+  assert.deepEqual(h.calls.owned, [{ userId: USER, purpose: "listing_fee", ref: "p1" }]);
+  assert.equal(h.calls.payments.length, 0);
+});
+
+test("listing_fee is accepted by the body validator; the amount is never in the body", () => {
+  assert.deepEqual(validateOrderBody({ purpose: "listing_fee", ref: "p1", amount: 1 }), {
+    purpose: "listing_fee",
+    ref: "p1",
+  });
 });
