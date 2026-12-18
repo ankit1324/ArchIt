@@ -181,11 +181,15 @@ function showElevations(which = 'front'){
     <button class="mbtn ghost" data-close>Close</button>`);
 }
 /* -------- AI photo: ask for a photograph of the design -------- */
-// Inside the designer only. Nothing is generated here: the builder sends a clean
-// 3D view and the exterior choices to the parent page, which files a request.
+// Inside the designer only. Nothing is generated here: the builder sends clean
+// 3D views (the one to paint, plus the same house from two other angles) and
+// the exterior choices to the parent page, which files a request.
 // A person makes the photograph; it then shows up under "Your AI photos".
 let aiView = 'corner', aiTime = 'day', aiBusy = false, aiTimer = null;
-let aiShot = null;      // the view that will be sent, as shown in the dialog
+let aiShot = null;      // the view that will be painted, as shown in the dialog
+// How far each view swings round the corner (0 = straight on, + = viewer's right).
+// 'left' is never offered as the view to paint: it goes along as a reference angle.
+const AI_VIEW_SIDE = {front:.16, corner:.8, left:-.8};
 let aiItems = null;     // my requests, from the parent page (null = not loaded yet)
 let aiNote = null;      // {ok, text} — the outcome of the last request
 let aiListFailed = false;
@@ -206,7 +210,7 @@ function shootPhotoBase(view){
   const W = 1280, H = 720;
   return withElevationScene(()=>{
     const cam = photoCamera(boundsOf(state.floors.flatMap(f=>f.blocks)), frontSide(), state.floors.length, state.floor,
-      view==='front' ? .16 : .8, camera.fov, W/H);
+      AI_VIEW_SIDE[view] ?? AI_VIEW_SIDE.corner, camera.fov, W/H);
     const aspect = camera.aspect, fog = scene.fog, near = fog?.near, far = fog?.far;
     if(fog){ fog.near = 500; fog.far = 1000; }             // a big house must not fade into the haze
     renderer.setPixelRatio(1); renderer.setSize(W, H, false);
@@ -258,6 +262,7 @@ function showAiPhoto(reshoot = true){
   if(reshoot || !aiShot) aiShot = shootPhotoBase(aiView);
   showModal(`<h3>AI photo of your home</h3>
     <p class="hint">Ask for a photograph of this design with your wall and roof choices. If the design is pinned on the map, the photo is set in that area. Our team makes each photo by hand, so it arrives here later, usually within a day.</p>
+    <p class="hint">We paint the view below. Two more angles of the house go with it, and a satellite picture of the pinned spot if there is one, so the photo stays true to your design.</p>
     <div class="airow"><span>View</span>${aiSeg('view', aiView, [['corner','Corner'],['front','Front']])}</div>
     <div class="airow"><span>Light</span>${aiSeg('time', aiTime, [['day','Day'],['evening','Evening']])}</div>
     <img class="elev-img" src="${aiShot}" alt="The view of the house that will be painted">
@@ -277,7 +282,11 @@ function requestAiPhoto(){
   if(aiBusy || !aiShot) return;
   aiBusy = true; aiNote = null;
   showAiPhoto(false);
-  parent.postMessage({type:'archit:ai-request', payload:{image:aiShot, time:aiTime, floors:state.floors.length,
+  // the same house from the other angles: reference for whoever paints aiShot
+  let extras = [];
+  try{ extras = Object.keys(AI_VIEW_SIDE).filter(v=>v !== aiView).map(shootPhotoBase); }
+  catch(e){ extras = []; }                                  // the request still goes with the one view
+  parent.postMessage({type:'archit:ai-request', payload:{image:aiShot, extras, time:aiTime, floors:state.floors.length,
     style:{facade:state.facade, facadeMat:state.facadeMat, roofStyle:state.roofStyle, roofCol:state.roofCol}}}, location.origin);
   // never leave the button stuck if the page never answers
   clearTimeout(aiTimer);

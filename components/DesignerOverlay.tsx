@@ -25,6 +25,8 @@ interface DesignerOverlayProps {
   budget?: number;
   /** label of the spot pinned on the map ("Sector 8, Chandigarh"); sets the scene of an AI photo */
   place?: string;
+  /** [lng, lat] of that pin, when the design has one: the AI photo request gets a satellite picture of it */
+  pin?: [number, number];
   /** the design's name, so an admin knows which AI photo request is which */
   designName?: string;
   facing?: DesignMeta["facing"];
@@ -57,7 +59,7 @@ type BuilderMessage =
   | { type: "archit:buy-template"; payload: { key: string; name: string } }
   | {
       type: "archit:ai-request";
-      payload: { image: string; time: string; floors: number; style: Record<string, string> };
+      payload: { image: string; extras?: string[]; time: string; floors: number; style: Record<string, string> };
     }
   | { type: "archit:ai-list" };
 
@@ -91,6 +93,7 @@ export default function DesignerOverlay({
   unit,
   budget,
   place,
+  pin,
   designName,
   facing,
   existingDesign,
@@ -108,6 +111,7 @@ export default function DesignerOverlay({
     unit,
     budget,
     place,
+    pin,
     designName,
     facing,
     existingDesign,
@@ -124,6 +128,7 @@ export default function DesignerOverlay({
       unit,
       budget,
       place,
+      pin,
       designName,
       facing,
       existingDesign,
@@ -196,8 +201,8 @@ export default function DesignerOverlay({
             buyingRef.current = false;
           });
       } else if (m.type === "archit:ai-request") {
-        // The builder sends its own 3D picture and exterior choices; the place,
-        // facing and name come from the design's details here. Nothing is
+        // The builder sends its own 3D pictures and exterior choices; the place,
+        // pin, facing and name come from the design's details here. Nothing is
         // generated: the server files a request for an admin and validates all
         // of this — the page is a relay, not a gate.
         if (requestingRef.current) {
@@ -212,7 +217,7 @@ export default function DesignerOverlay({
         void fetch("/api/ai-photos", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ...m.payload, facing: p.facing, place: p.place, designName: p.designName }),
+          body: JSON.stringify({ ...m.payload, facing: p.facing, place: p.place, pin: p.pin, designName: p.designName }),
         })
           .then(
             async (r): Promise<Reply> => {

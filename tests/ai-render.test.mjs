@@ -4,7 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRenderPrompt, sanitizePlace, FACADE_COLOURS, FACADE_MATERIALS, ROOF_STYLES, ROOF_COLOURS } from '../lib/ai-render/prompt.ts';
 import { parseRenderRequest, MAX_IMAGE_BYTES } from '../lib/ai-render/request.ts';
-import { renderImage, AiRenderError } from '../lib/ai-render/gemini.ts';
 
 /* ---------- the builder's catalog, so the prompt can never fall behind it ---------- */
 const catSrc = readFileSync(new URL('../builder/src/catalog.js', import.meta.url), 'utf8')
@@ -108,88 +107,49 @@ test('junk bodies are refused', () => {
   for (const body of [null, undefined, 'x', 5, [], {}]) assert.equal(parseRenderRequest(body).ok, false);
 });
 
-/* ============================== model client ============================== */
-const OUT = Buffer.from('fake-png-bytes').toString('base64');
-const okBody = (part) => ({ candidates: [{ content: { parts: [{ text: 'Here is your render.' }, part] }, finishReason: 'STOP' }] });
-function fakeFetch(status, body, capture = {}) {
-  return async (url, init) => {
-    capture.url = String(url); capture.init = init; capture.body = JSON.parse(init.body);
-    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  };
-}
-const input = { imageBase64: JPEG.toString('base64'), mime: 'image/jpeg', prompt: 'make it real' };
-const deps = (fetch) => ({ fetch, apiKey: 'k-123', model: 'gemini-nano-banana-2.1', baseUrl: 'https://generativelanguage.googleapis.com/v1', timeoutMs: 1000 });
-
-test('the request matches the documented REST shape', async () => {
-  const cap = {};
-  await renderImage(input, deps(fakeFetch(200, okBody({ inlineData: { mimeType: 'image/png', data: OUT } }), cap)));
-  assert.equal(cap.url, 'https://generativelanguage.googleapis.com/v1/models/gemini-nano-banana-2.1:generateContent');
-  assert.equal(cap.init.method, 'POST');
-  assert.equal(cap.init.headers['x-goog-api-key'], 'k-123');
-  assert.doesNotMatch(cap.url, /k-123/);                                   // the key never goes in the URL
-  const parts = cap.body.contents[0].parts;
-  assert.equal(parts[0].text, 'make it real');
-  assert.deepEqual(parts[1], { inline_data: { mime_type: 'image/jpeg', data: input.imageBase64 } });
-  assert.deepEqual(cap.body.generationConfig.responseModalities, ['TEXT', 'IMAGE']);
-  assert.equal(cap.body.generationConfig.imageConfig.aspectRatio, '16:9');
+/* ============================== more pictures, and the map pin ============================== */
+test('extra angles of the house are accepted, checked like the main picture, and capped', () => {
+  const r = parseRenderRequest(good({ extras: [dataUrl(), dataUrl()] }));
+  assert.equal(r.ok, true);
+  assert.equal(r.value.extras.length, 2);
+  assert.ok(Buffer.from(r.value.extras[0].imageBase64, 'base64').equals(JPEG));
+  // an older builder sends none
+  assert.deepEqual(parseRenderRequest(good()).value.extras, []);
+  assert.equal(parseRenderRequest(good({ extras: [dataUrl(), dataUrl(), dataUrl()] })).ok, false);
+  assert.equal(parseRenderRequest(good({ extras: 'x' })).ok, false);
+  assert.equal(parseRenderRequest(good({ extras: [dataUrl(Buffer.from('<html>'), 'image/jpeg')] })).ok, false);
+  assert.equal(parseRenderRequest(good({ extras: ['https://example.test/a.jpg'] })).ok, false);
 });
 
-test('the picture is read from either casing the API may answer in', async () => {
-  const camel = await renderImage(input, deps(fakeFetch(200, okBody({ inlineData: { mimeType: 'image/png', data: OUT } }))));
-  assert.deepEqual({ ...camel }, { mime: 'image/png', base64: OUT });
-  const snake = await renderImage(input, deps(fakeFetch(200, okBody({ inline_data: { mime_type: 'image/jpeg', data: OUT } }))));
-  assert.deepEqual({ ...snake }, { mime: 'image/jpeg', base64: OUT });
+test('all the pictures together stay under the size cap', () => {
+  const half = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(Math.ceil(MAX_IMAGE_BYTES / 2))]);
+  assert.equal(parseRenderRequest(good({ image: dataUrl(half) })).ok, true);
+  assert.equal(parseRenderRequest(good({ image: dataUrl(half), extras: [dataUrl(half)] })).ok, false);
 });
 
-test('interim "thought" pictures are skipped for the final one', async () => {
-  const body = { candidates: [{ content: { parts: [
-    { thought: true, inlineData: { mimeType: 'image/png', data: 'DRAFT' } },
-    { inlineData: { mimeType: 'image/png', data: OUT } },
-  ] } }] };
-  assert.equal((await renderImage(input, deps(fakeFetch(200, body)))).base64, OUT);
-});
-
-const kindOf = async (p) => { try { await p; return 'no error'; } catch (e) { assert.ok(e instanceof AiRenderError, String(e)); return e.kind; } };
-
-test('failures are sorted into kinds the route can explain', async () => {
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(200, { promptFeedback: { blockReason: 'SAFETY' } })))), 'blocked');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(200, { candidates: [{ finishReason: 'IMAGE_SAFETY', content: { parts: [] } }] })))), 'blocked');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(200, okBody({ text: 'I cannot draw that.' }))))), 'no_image');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(429, { error: { message: 'quota' } })))), 'busy');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(403, { error: { message: 'API key not valid' } })))), 'config');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(404, { error: { message: 'model not found' } })))), 'config');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(500, 'oops')))), 'upstream');
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(200, 'not json')))), 'upstream');
-});
-
-test('a key with no image quota (billing off) is a setup fault, not "busy"', async () => {
-  // Google's real answer for a free-tier key: 429, quota metric with limit 0
-  const noBilling = { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message:
-    'You exceeded your current quota, please check your plan and billing details.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-nano-banana-2.1' } };
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(429, noBilling)))), 'config');
-  // an ordinary per-minute limit still reads as busy: waiting does help
-  const perMinute = { error: { code: 429, message: 'Quota exceeded for metric: generate_requests_per_minute, limit: 10, model: gemini-nano-banana-2.1' } };
-  assert.equal(await kindOf(renderImage(input, deps(fakeFetch(429, perMinute)))), 'busy');
-});
-
-test('a hung model is cut off and reported as a timeout', async () => {
-  // AbortSignal.timeout uses an unref'd timer: with nothing else pending, Node
-  // would end this file before it fires (CI did). A real request keeps the
-  // server alive; here a plain timer does, cleared once the abort lands.
-  const keepAlive = setTimeout(() => {}, 10_000);
-  const hang = (_url, init) => new Promise((_, reject) => {
-    init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new DOMException('aborted', 'TimeoutError')));
-  });
-  try {
-    assert.equal(await kindOf(renderImage(input, { ...deps(hang), timeoutMs: 20 })), 'timeout');
-  } finally {
-    clearTimeout(keepAlive);
+test('the map pin is a real spot or nothing', () => {
+  assert.deepEqual(parseRenderRequest(good({ pin: [76.7794123456, 30.7333] })).value.pin, [76.779412, 30.7333]);
+  for (const bad of [undefined, null, [0, 0], [200, 10], [10, 95], ['76', '30'], [76], [76, 30, 1], [NaN, 1], 'x', { lng: 1, lat: 2 }]) {
+    assert.equal(parseRenderRequest(good({ pin: bad })).value.pin, undefined, JSON.stringify(bad));
   }
 });
 
-test('errors never carry the API key', async () => {
-  try { await renderImage(input, deps(fakeFetch(403, { error: { message: 'API key k-123 not valid' } }))); assert.fail('should throw'); }
-  catch (e) { assert.doesNotMatch(String(e.message) + String(e.detail ?? ''), /k-123/); }
+test('the prompt says which picture to paint and what the others are for', () => {
+  const brief = parseRenderRequest(good()).value;
+  const alone = buildRenderPrompt(brief);
+  assert.match(alone, /first attached picture/);
+  assert.doesNotMatch(alone, /other angles|satellite/);
+  const full = buildRenderPrompt(brief, { extraViews: 2, map: true });
+  assert.match(full, /next 2 pictures show the same house from other angles/);
+  assert.match(full, /Paint the first view, and only that one/);
+  assert.match(full, /satellite view with the plot at its centre/);
+  assert.match(buildRenderPrompt(brief, { extraViews: 1 }), /The next picture shows the same house/);
+  assert.doesNotMatch(buildRenderPrompt(brief, { extraViews: 2 }), /satellite/);
+  assert.ok(full.length < 4000, 'fits the prompt column');
+});
+
+test('the prompt forbids inventing parts the model does not show', () => {
+  assert.match(buildRenderPrompt(parseRenderRequest(good()).value), /Add nothing the model does not show/);
 });
 
 /* ============================== the builder's camera ============================== */
@@ -213,7 +173,7 @@ const bb = { cx: 1, cz: -2, w: 9.6, d: 9.9 };
 test('the photo is taken from outside the front, at about eye level, aimed at the house', () => {
   const out = { S: [0, 1], N: [0, -1], E: [1, 0], W: [-1, 0] };
   for (const front of ['N', 'E', 'S', 'W']) {
-    for (const side of [0.16, 0.8]) {
+    for (const side of [0.16, 0.8, -0.8]) {
       const c = camCtx.photoCamera(bb, front, 1, 0, side, 38, 16 / 9);
       const dx = c.pos[0] - bb.cx, dz = c.pos[2] - bb.cz;
       assert.ok(dx * out[front][0] + dz * out[front][1] > Math.hypot(bb.w, bb.d) / 2, `${front}/${side}: not in front of the house`);
@@ -232,6 +192,22 @@ test('the corner view swings to the viewer\'s right; the whole house stays in fr
     const dist = Math.hypot(c.pos[0] - bb.cx, c.pos[2] - bb.cz);
     assert.ok(dist * Math.tan(hHalf) >= Math.hypot(bb.w, bb.d) / 2, 'house wider than the frame');
   }
+});
+
+test('the reference angle from the other corner swings left and still holds the house', () => {
+  const m = bsrc.match(/^const AI_VIEW_SIDE = (\{.*\});$/m);
+  assert.ok(m, 'builder names its views');
+  const sides = vm.runInNewContext(`(${m[1]})`);
+  assert.deepEqual(Object.keys(sides).sort(), ['corner', 'front', 'left']);
+  const right = camCtx.photoCamera(bb, 'S', 1, 0, sides.corner, 38, 16 / 9), left = camCtx.photoCamera(bb, 'S', 1, 0, sides.left, 38, 16 / 9);
+  assert.ok(left.pos[0] < bb.cx && right.pos[0] > bb.cx);
+  assert.ok(Math.abs(Math.hypot(left.pos[0] - bb.cx, left.pos[2] - bb.cz) - Math.hypot(right.pos[0] - bb.cx, right.pos[2] - bb.cz)) < 1e-9);
+});
+
+test('a request sends the view to paint plus the other angles', () => {
+  const fn = lift('requestAiPhoto');
+  assert.match(fn, /Object\.keys\(AI_VIEW_SIDE\)\.filter\(v=>v !== aiView\)\.map\(shootPhotoBase\)/);
+  assert.match(fn, /image:aiShot, extras,/);
 });
 
 test('taller houses and upper active floors still frame from the real ground', () => {

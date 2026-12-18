@@ -13,6 +13,34 @@ export const MAX_REQUESTS_PER_DAY = 5;
 // Vercel refuses request bodies over 4.5 MB before our code runs: stay under it
 export const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 
+/** Other angles of the house sent along with the view to paint. */
+export const MAX_EXTRA_VIEWS = 2;
+
+/** The pictures an admin works from, by the name the picture route knows them. */
+export type AiPhotoSource = "input" | "extra1" | "extra2" | "map";
+const SOURCES: readonly AiPhotoSource[] = ["input", "extra1", "extra2", "map"];
+export const isAiPhotoSource = (v: unknown): v is AiPhotoSource => SOURCES.includes(v as AiPhotoSource);
+
+type SourcePaths = Pick<AiPhotoRow, "input_path" | "extra_paths" | "map_path">;
+
+/** Where one of a request's source pictures is stored, or null if it has none. */
+export function sourcePath(row: SourcePaths, which: AiPhotoSource): string | null {
+  if (which === "input") return row.input_path || null;
+  if (which === "map") return row.map_path || null;
+  return row.extra_paths?.[which === "extra1" ? 0 : 1] || null;
+}
+
+/** A request's source pictures in the order an image tool should be given them. */
+export function sourcePictures(row: SourcePaths): { which: AiPhotoSource; label: string; file: string }[] {
+  const named: [AiPhotoSource, string, string][] = [
+    ["input", "1. Paint this view", "1-paint-this-view"],
+    ["extra1", "2. Same house, another angle", "2-other-angle"],
+    ["extra2", "3. Same house, another angle", "3-other-angle"],
+    ["map", "Satellite view of the pinned spot", "satellite"],
+  ];
+  return named.filter(([which]) => sourcePath(row, which)).map(([which, label, file]) => ({ which, label, file }));
+}
+
 export type AiPhotoStatus = "pending" | "done" | "rejected";
 
 export interface AiPhotoRow {
@@ -21,7 +49,12 @@ export interface AiPhotoRow {
   design_name: string;
   place: string | null;
   prompt: string;
+  /** the view to paint */
   input_path: string;
+  /** the same house from other angles (at most MAX_EXTRA_VIEWS); null on rows from before the column */
+  extra_paths: string[] | null;
+  /** satellite picture of the pinned spot, when the design has a pin */
+  map_path: string | null;
   result_path: string | null;
   status: AiPhotoStatus;
   admin_note: string | null;

@@ -7,10 +7,21 @@ const btn =
   "inline-flex min-h-11 items-center justify-center rounded-[5px] border px-4 text-[13px] font-semibold whitespace-nowrap transition-colors focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9";
 
 /**
- * The by-hand path for one AI photo request: copy the prompt, save the
- * builder's picture, make the photo in an image tool, then upload it here.
+ * The tools for one AI photo request: copy the prompt, save the pictures it
+ * came with, make the photo in an image tool, then upload it here.
  */
-export default function AiPhotoTools({ id, prompt, done }: { id: string; prompt: string; done: boolean }) {
+export default function AiPhotoTools({
+  id,
+  prompt,
+  done,
+  pictures,
+}: {
+  id: string;
+  prompt: string;
+  done: boolean;
+  /** the request's source pictures, in the order the image tool should get them */
+  pictures: { which: string; label: string }[];
+}) {
   const router = useRouter();
   const fileRef = useRef<HTMLInputElement>(null);
   const [copied, setCopied] = useState(false);
@@ -62,12 +73,16 @@ export default function AiPhotoTools({ id, prompt, done }: { id: string; prompt:
         <button type="button" onClick={copy} className={`${btn} border-line-strong text-ink hover:border-ink`}>
           {copied ? "Copied" : "Copy prompt"}
         </button>
-        <a
-          href={`/api/ai-photos/${id}/image?which=input&download=1`}
-          className={`${btn} border-line-strong text-ink hover:border-ink`}
-        >
-          Download picture
-        </a>
+        {pictures.map((p) => (
+          <a
+            key={p.which}
+            href={`/api/ai-photos/${id}/image?which=${p.which}&download=1`}
+            aria-label={`Download: ${p.label}`}
+            className={`${btn} border-line-strong text-ink hover:border-ink`}
+          >
+            Download {p.which === "map" ? "satellite" : p.label.slice(0, 1)}
+          </a>
+        ))}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <label className="sr-only" htmlFor={`file-${id}`}>

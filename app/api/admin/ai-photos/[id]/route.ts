@@ -6,11 +6,9 @@ import {
   extForMime,
   isRequestId,
   MAX_RESULT_BYTES,
-  mimeForPath,
   sniffImage,
   type AiPhotoRow,
 } from "@/lib/ai-photos";
-import { AiRenderError, renderImage } from "@/lib/ai-render/gemini";
 import { db } from "@/lib/db";
 import { sanitizeImage } from "@/lib/image-sanitize";
 import { afterResponse, notifyAiPhotoDecision } from "@/lib/notify";
@@ -20,28 +18,13 @@ import { readBodyCapped } from "@/lib/request";
  * Finish an AI photo request.
  *
  *   multipart, field `file`          attach the photo the admin made by hand
- *   JSON { action: "generate" }      make it with the image model (needs
- *                                    GEMINI_API_KEY on a billed Google project)
  *   JSON { action: "reject", note }  turn it down; the note is shown to the user
  *
- * Attaching again replaces the result, so a poor photo can be redone.
+ * Nothing here calls an image model: a person makes every photo. Attaching
+ * again replaces the result, so a poor photo can be redone.
  */
 
-// "generate" waits on the image model, which usually answers in 10-30 s
-export const maxDuration = 60;
-const MODEL_TIMEOUT_MS = 50_000;
-
 const fail = (status: number, error: string) => Response.json({ error }, { status });
-
-/** What the admin sees for each way the model can fail. */
-const MODEL_ERRORS: Record<AiRenderError["kind"], string> = {
-  blocked: "The model declined this picture. Make it by hand and upload it.",
-  no_image: "The model answered without a picture. Try again, or upload one.",
-  busy: "The model is rate-limited. Try again in a minute.",
-  config: "The API key cannot make images: its Google project needs billing (or the key or model id is wrong). Upload a photo made by hand instead.",
-  timeout: "The model took too long. Try again.",
-  upstream: "The model failed. Try again, or upload one.",
-};
 
 async function attach(row: Pick<AiPhotoRow, "id" | "status" | "user_id" | "design_name" | "result_path">, image: Buffer, mime: string, adminId: string) {
   const path = `out/${row.id}-${crypto.randomUUID()}.${extForMime(mime)}`;
@@ -50,8 +33,7 @@ async function attach(row: Pick<AiPhotoRow, "id" | "status" | "user_id" | "desig
     console.error(`ai-photos ${row.id}: result upload failed:`, upload.error.message);
     return fail(500, "Could not store the photo. Try again.");
   }
-  // Only if nobody changed the request since we read it: two admins (or Upload
-  // and Generate) finishing the same request at once must not both "win", leave
+  // Only if nobody changed the request since we read it: two admins finishing the same request at once must not both "win", leave
   // an unreferenced photo behind, and send the user two "ready" emails.
   let update = db
     .from("ai_photo_requests")
@@ -88,9 +70,9 @@ export async function POST(
 
   const { data: row, error } = await db
     .from("ai_photo_requests")
-    .select("id, status, user_id, design_name, prompt, input_path, result_path")
+    .select("id, status, user_id, design_name, result_path")
     .eq("id", id)
-    .maybeSingle<Pick<AiPhotoRow, "id" | "status" | "user_id" | "design_name" | "prompt" | "input_path" | "result_path">>();
+    .maybeSingle<Pick<AiPhotoRow, "id" | "status" | "user_id" | "design_name" | "result_path">>();
   if (error) {
     console.error(`POST /api/admin/ai-photos/${id} failed:`, error.message);
     return fail(500, "internal error");
@@ -151,44 +133,6 @@ export async function POST(
       afterResponse(() => notifyAiPhotoDecision({ userId: row.user_id, designName: row.design_name, done: false, note }));
     }
     return Response.json({ id, status: "rejected" });
-  }
-
-  /* ---- make it with the image model ---- */
-  if (body.action === "generate") {
-    const apiKey = process.env.GEMINI_API_KEY || "";
-    if (!apiKey) return fail(503, "No GEMINI_API_KEY is set. Make the photo by hand and upload it.");
-    const input = await db.storage.from(AI_PHOTOS_BUCKET).download(row.input_path);
-    if (input.error || !input.data) {
-      console.error(`ai-photos ${id}: input download failed:`, input.error?.message);
-      return fail(500, "Could not read the picture for this request.");
-    }
-    try {
-      const out = await renderImage(
-        {
-          imageBase64: Buffer.from(await input.data.arrayBuffer()).toString("base64"),
-          mime: mimeForPath(row.input_path),
-          prompt: row.prompt,
-        },
-        {
-          fetch,
-          apiKey,
-          model: process.env.AI_RENDER_MODEL || "gemini-nano-banana-2.1",
-          baseUrl: process.env.AI_RENDER_API_BASE || "https://generativelanguage.googleapis.com/v1",
-          timeoutMs: MODEL_TIMEOUT_MS,
-        },
-      );
-      const buf = Buffer.from(out.base64, "base64");
-      const mime = sniffImage(buf);
-      if (!mime) return fail(502, "The model sent something that is not an image. Try again.");
-      return attach(row, buf, mime, adminId);
-    } catch (err) {
-      if (err instanceof AiRenderError) {
-        console.error(`ai-photos ${id}: model ${err.kind}: ${err.message}${err.detail ? ` | ${err.detail}` : ""}`);
-        return fail(err.kind === "config" ? 503 : 502, MODEL_ERRORS[err.kind]);
-      }
-      console.error(`ai-photos ${id}: generate failed:`, err);
-      return fail(500, "internal error");
-    }
   }
 
   return fail(400, "unknown action");
