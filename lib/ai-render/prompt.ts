@@ -1,5 +1,5 @@
 /**
- * The instruction sent with the builder's 3D picture. The picture fixes the
+ * The instruction an admin gives an image tool with the builder's 3D picture. The picture fixes the
  * shape; this text says what it is made of, where it stands and how it is lit,
  * and — most of all — what the model must leave alone.
  *
@@ -100,8 +100,18 @@ export function sanitizePlace(value: unknown): string {
     .trim();
 }
 
-export function buildRenderPrompt(brief: RenderBrief): string {
+/** What else goes to the image tool along with the view to paint. */
+export interface RenderAttachments {
+  /** how many more pictures of the same house, from other angles */
+  extraViews?: number;
+  /** a satellite picture of the plot's surroundings is attached last */
+  map?: boolean;
+}
+
+export function buildRenderPrompt(brief: RenderBrief, attached: RenderAttachments = {}): string {
   const { style, time } = brief;
+  const extraViews = Math.max(0, Math.round(attached.extraViews ?? 0));
+  const others = extraViews === 1 ? "The next picture shows" : `The next ${extraViews} pictures show`;
   const floors = Math.min(3, Math.max(1, Math.round(brief.floors) || 1));
   const place = sanitizePlace(brief.place);
   const setting = place
@@ -110,9 +120,15 @@ export function buildRenderPrompt(brief: RenderBrief): string {
   const facing = brief.facing ? ` The front of the plot faces ${COMPASS[brief.facing]}.` : "";
 
   return [
-    "Turn the attached 3D model view of a house into a photorealistic exterior photograph of the finished home.",
+    "Turn the first attached picture, a 3D model view of a house, into a photorealistic exterior photograph of the finished home.",
+    ...(extraViews
+      ? [`${others} the same house from other angles. Use them only to understand its true shape. Paint the first view, and only that one.`]
+      : []),
+    ...(attached.map
+      ? ["The last picture is a satellite view with the plot at its centre. Use it only for the setting around the house: the road, the neighbouring buildings and the greenery."]
+      : []),
     "",
-    `Keep the design exactly as modelled: the building's shape and proportions, its ${STOREYS[floors - 1]} height, the roof form, and the position, size and number of every window, door, balcony, railing, porch and column. Keep the same camera angle and framing. Do not add or remove storeys, windows or doors, and do not restyle the architecture.`,
+    `Keep the design exactly as modelled: the building's shape and proportions, its ${STOREYS[floors - 1]} height, the roof form, and the position, size and number of every window, door, balcony, railing, porch and column. Keep the same camera angle and framing. Do not add or remove storeys, windows or doors, and do not restyle the architecture. Add nothing the model does not show: no extra porch, column, cladding, balcony or roof shape.`,
     "",
     "Finish it as a real, newly built home:",
     `- Walls: ${FACADE_COLOURS[style.facade]} ${FACADE_MATERIALS[style.facadeMat]}.`,

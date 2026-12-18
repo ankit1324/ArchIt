@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import { auth } from "@clerk/nextjs/server";
 import { isAdmin } from "@/lib/admin";
-import { resultImageUrl, type AiPhotoRow } from "@/lib/ai-photos";
+import { resultImageUrl, sourcePictures, type AiPhotoRow } from "@/lib/ai-photos";
 import { db } from "@/lib/db";
 import AdminAction from "../AdminAction";
 import { Badge, card, Empty, LoadError, PageHeader, Section, UserLink, when } from "../ui";
@@ -11,7 +11,7 @@ export const metadata = { title: "AI photos" };
 
 type Row = AiPhotoRow & { completed_by: string | null };
 const COLUMNS =
-  "id, user_id, design_name, place, prompt, input_path, result_path, status, admin_note, created_at, completed_at, completed_by";
+  "id, user_id, design_name, place, prompt, input_path, extra_paths, map_path, result_path, status, admin_note, created_at, completed_at, completed_by";
 const PENDING_LIMIT = 100;
 const RECENT_LIMIT = 30;
 
@@ -21,8 +21,9 @@ const Picture = ({ src, alt }: { src: string; alt: string }) => (
   <img src={src} alt={alt} loading="lazy" className="w-full rounded-[5px] border border-line bg-paper" />
 );
 
-function RequestCard({ r, canGenerate }: { r: Row; canGenerate: boolean }) {
+function RequestCard({ r }: { r: Row }) {
   const pending = r.status === "pending";
+  const sources = sourcePictures(r);
   return (
     <li className={`${card} text-[14px]`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -36,12 +37,25 @@ function RequestCard({ r, canGenerate }: { r: Row; canGenerate: boolean }) {
         <Badge label={r.status} />
       </div>
 
-      <div className="mt-3 grid gap-4 md:grid-cols-2">
-        <figure>
-          <Picture src={`/api/ai-photos/${r.id}/image?which=input`} alt="The builder's picture of the design" />
-          <figcaption className="mt-1 text-[12px] text-ink-soft">The design, as sent</figcaption>
-        </figure>
-        {r.result_path ? (
+      {/* what the image tool is given, in this order: the view to paint first */}
+      <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {sources.map((p) => (
+          <figure key={p.which}>
+            <Picture src={`/api/ai-photos/${r.id}/image?which=${p.which}`} alt={p.label} />
+            <figcaption className="mt-1 text-[12px] text-ink-soft">{p.label}</figcaption>
+          </figure>
+        ))}
+      </div>
+
+      <div className="mt-4 grid gap-4 md:grid-cols-2">
+        <div>
+          <p className="text-[12px] font-bold uppercase tracking-[0.1em] text-ink-soft">Prompt</p>
+          {/* Rendered as text (React escapes it). */}
+          <p className="mt-1 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-[5px] border border-line bg-paper p-3 text-[13px] leading-[1.6]">
+            {r.prompt}
+          </p>
+        </div>
+        {r.result_path && (
           <figure>
             <Picture src={resultImageUrl(r.id, r.result_path) ?? ""} alt="The photo sent to the user" />
             <figcaption className="mt-1 text-[12px] text-ink-soft">
@@ -54,14 +68,6 @@ function RequestCard({ r, canGenerate }: { r: Row; canGenerate: boolean }) {
               )}
             </figcaption>
           </figure>
-        ) : (
-          <div>
-            <p className="text-[12px] font-bold uppercase tracking-[0.1em] text-ink-soft">Prompt</p>
-            {/* Rendered as text (React escapes it). */}
-            <p className="mt-1 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-[5px] border border-line bg-paper p-3 text-[13px] leading-[1.6]">
-              {r.prompt}
-            </p>
-          </div>
         )}
       </div>
 
@@ -72,19 +78,16 @@ function RequestCard({ r, canGenerate }: { r: Row; canGenerate: boolean }) {
       {/* a rejected request can still be finished: uploading undoes a mistaken reject */}
       {(
         <div className="mt-3 flex flex-col gap-3 border-t border-line pt-3">
-          <AiPhotoTools id={r.id} prompt={r.prompt} done={r.status === "done"} />
+          <AiPhotoTools
+            id={r.id}
+            prompt={r.prompt}
+            done={r.status === "done"}
+            pictures={sources.map((p) => ({ which: p.which, label: p.label }))}
+          />
           {pending && (
             <AdminAction
               endpoint={`/api/admin/ai-photos/${r.id}`}
               actions={[
-                ...(canGenerate
-                  ? [{
-                      action: "generate",
-                      label: "Generate with Gemini",
-                      tone: "neutral" as const,
-                      confirm: "Make this photo with the API key? It is billed to the key's Google project and takes about half a minute.",
-                    }]
-                  : []),
                 {
                   action: "reject",
                   label: "Reject",
@@ -105,9 +108,9 @@ function RequestCard({ r, canGenerate }: { r: Row; canGenerate: boolean }) {
  * AI photo requests from the designer: the waiting queue (oldest first), then
  * what was recently sent or turned down.
  *
- * By hand: copy the prompt, download the picture, give both to an image tool
- * (Gemini, for one), and upload what it makes. With a billed API key set, the
- * "Generate with Gemini" button does the same in one step.
+ * Every photo is made by hand: copy the prompt, download the pictures, give
+ * them all to an image tool, and upload what it makes. Nothing here calls an
+ * image model.
  */
 export default async function AdminAiPhotos() {
   const { userId } = await auth();
@@ -129,7 +132,6 @@ export default async function AdminAiPhotos() {
       .limit(RECENT_LIMIT)
       .returns<Row[]>(),
   ]);
-  const canGenerate = Boolean(process.env.GEMINI_API_KEY);
   const waiting = pending.data ?? [];
   const finished = recent.data ?? [];
 
@@ -138,8 +140,8 @@ export default async function AdminAiPhotos() {
       <PageHeader title="AI photos">
         <p className="mt-3 max-w-2xl text-[15px] leading-[1.7] text-ink-soft">
           People ask for a photograph of their design. For each one: copy the prompt, download the
-          picture, give both to an image tool, and upload the photo it makes. The person then finds
-          it in the designer.
+          pictures, give them all to an image tool in the order shown (the view to paint first), and
+          upload the photo it makes. The person then finds it in the designer.
         </p>
       </PageHeader>
       <LoadError errors={[pending.error?.message, recent.error?.message]} />
@@ -148,7 +150,7 @@ export default async function AdminAiPhotos() {
         {waiting.length ? (
           <ul className="flex flex-col gap-4">
             {waiting.map((r) => (
-              <RequestCard key={r.id} r={r} canGenerate={canGenerate} />
+              <RequestCard key={r.id} r={r} />
             ))}
           </ul>
         ) : (
@@ -160,7 +162,7 @@ export default async function AdminAiPhotos() {
         {finished.length ? (
           <ul className="flex flex-col gap-4">
             {finished.map((r) => (
-              <RequestCard key={r.id} r={r} canGenerate={canGenerate} />
+              <RequestCard key={r.id} r={r} />
             ))}
           </ul>
         ) : (

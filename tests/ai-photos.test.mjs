@@ -3,15 +3,18 @@ import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  cleanDesignName, cleanNote, extForMime, isRequestId, mimeForPath, sniffImage, toAiPhotoItem,
-  MAX_PENDING_REQUESTS, MAX_REQUESTS_PER_DAY,
+  cleanDesignName, cleanNote, extForMime, isAiPhotoSource, isRequestId, mimeForPath, sniffImage, sourcePath, sourcePictures, toAiPhotoItem,
+  MAX_EXTRA_VIEWS, MAX_PENDING_REQUESTS, MAX_REQUESTS_PER_DAY,
 } from '../lib/ai-photos.ts';
+import { existsSync } from 'node:fs';
+import { fetchMapPicture, parsePin, planMapPicture, MAP_SIZE, MAP_ZOOM } from '../lib/ai-photos-map.ts';
+import sharp from 'sharp';
 import { builderSource } from '../scripts/builder-source.mjs';
 
 const ID = '0b9f6e0a-3c1d-4f7e-9a55-2d0c8e4b7a11';
 const row = (over = {}) => ({
   id: ID, user_id: 'user_secret', design_name: 'My home', place: 'Pune', prompt: 'SECRET PROMPT',
-  input_path: 'in/abc.jpg', result_path: null, status: 'pending', admin_note: null,
+  input_path: 'in/abc.jpg', extra_paths: ['in/e1.jpg', 'in/e2.jpg'], map_path: 'map/m.jpg', result_path: null, status: 'pending', admin_note: null,
   created_at: '2026-11-14T10:00:00Z', completed_at: null, ...over,
 });
 
@@ -45,7 +48,7 @@ test('done without a stored result still shows no picture', () => {
 
 test('the prompt, storage paths and user id never reach the requester', () => {
   const text = JSON.stringify(toAiPhotoItem(row({ status: 'done', result_path: 'out/secret-path.png' })));
-  for (const leak of ['SECRET PROMPT', 'user_secret', 'in/abc.jpg', 'secret-path', 'Pune']) assert.ok(!text.includes(leak), leak);
+  for (const leak of ['SECRET PROMPT', 'user_secret', 'in/abc.jpg', 'in/e1.jpg', 'map/m.jpg', 'secret-path', 'Pune']) assert.ok(!text.includes(leak), leak);
 });
 
 /* ============================== input cleaning ============================== */
@@ -108,13 +111,93 @@ test('the caps are enforced in the database too, with the same numbers', () => {
   }
 });
 
-test('no route generates a picture for an ordinary user', () => {
-  // the image model is reachable only from the admin route
-  const userRoute = readFileSync(new URL('../app/api/ai-photos/route.ts', import.meta.url), 'utf8');
-  assert.doesNotMatch(userRoute, /renderImage|GEMINI_API_KEY/);
+test('no image model is called anywhere: every photo is made by a person', () => {
+  assert.equal(existsSync(new URL('../lib/ai-render/gemini.ts', import.meta.url)), false);
+  for (const file of ['../app/api/ai-photos/route.ts', '../app/api/admin/ai-photos/[id]/route.ts', '../app/admin/ai-photos/page.tsx', '../.env.example']) {
+    const text = readFileSync(new URL(file, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, /renderImage|GEMINI|generativelanguage|"generate"/i, file);
+  }
   const adminRoute = readFileSync(new URL('../app/api/admin/ai-photos/[id]/route.ts', import.meta.url), 'utf8');
   assert.match(adminRoute, /requireAdmin\(\)/);
-  assert.match(adminRoute, /renderImage/);
+});
+
+/* ============================== the pictures a request comes with ============================== */
+test('the extra pictures have their own columns, and the same cap as the code', () => {
+  const sql = readFileSync(new URL('../supabase/migrations/20261117100000_ai_photo_extra_pictures.sql', import.meta.url), 'utf8');
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS extra_paths TEXT\[\] NOT NULL DEFAULT '\{\}'/);
+  assert.match(sql, new RegExp(`cardinality\\(extra_paths\\) <= ${MAX_EXTRA_VIEWS}\\)`));
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS map_path TEXT/);
+  assert.doesNotMatch(sql, /DROP |DELETE /);                          // additive only
+});
+
+test('source pictures are listed in the order the image tool should get them', () => {
+  const all = sourcePictures(row());
+  assert.deepEqual(all.map((p) => p.which), ['input', 'extra1', 'extra2', 'map']);
+  assert.match(all[0].label, /Paint this view/);
+  assert.equal(sourcePath(row(), 'extra2'), 'in/e2.jpg');
+  assert.equal(sourcePath(row(), 'map'), 'map/m.jpg');
+  // a request from before the extra pictures, or a design with no pin
+  const old = row({ extra_paths: null, map_path: null });
+  assert.deepEqual(sourcePictures(old).map((p) => p.which), ['input']);
+  assert.equal(sourcePath(old, 'extra1'), null);
+  assert.deepEqual(sourcePictures(row({ extra_paths: ['in/e1.jpg'], map_path: null })).map((p) => p.which), ['input', 'extra1']);
+});
+
+test('the picture route knows only the named sources', () => {
+  for (const ok of ['input', 'extra1', 'extra2', 'map']) assert.equal(isAiPhotoSource(ok), true);
+  for (const bad of ['result', 'extra3', '../x', '', null, 1]) assert.equal(isAiPhotoSource(bad), false, String(bad));
+});
+
+/* ============================== the satellite picture of the pin ============================== */
+const PIN = [76.7794, 30.7333];
+test('a pin must be a real place', () => {
+  assert.deepEqual(parsePin(PIN), PIN);
+  for (const bad of [[0, 0], [181, 0], [0, 86], ['1', '2'], [1], null, undefined, 'x']) assert.equal(parsePin(bad), undefined, JSON.stringify(bad));
+});
+
+test('the tiles asked for cover the square around the pin, from the satellite server only', () => {
+  const plan = planMapPicture(PIN);
+  assert.equal(plan.size, MAP_SIZE);
+  assert.ok(plan.tiles.length >= 9 && plan.tiles.length <= 16, String(plan.tiles.length));
+  for (const t of plan.tiles) {
+    assert.match(t.url, new RegExp(`^https://server\\.arcgisonline\\.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${MAP_ZOOM}/\\d+/\\d+$`));
+    assert.ok(t.left > -256 && t.left < MAP_SIZE && t.top > -256 && t.top < MAP_SIZE);
+  }
+  // every pixel of the square is under some tile
+  for (const [x, y] of [[0, 0], [MAP_SIZE - 1, 0], [0, MAP_SIZE - 1], [MAP_SIZE - 1, MAP_SIZE - 1], [MAP_SIZE / 2, MAP_SIZE / 2]]) {
+    assert.ok(plan.tiles.some((t) => x >= t.left && x < t.left + 256 && y >= t.top && y < t.top + 256), `${x},${y}`);
+  }
+  // the pin is in the middle: its tile holds the centre pixel
+  const n = 2 ** MAP_ZOOM, tx = Math.floor(((PIN[0] + 180) / 360) * n);
+  const centre = plan.tiles.find((t) => MAP_SIZE / 2 >= t.left && MAP_SIZE / 2 < t.left + 256 && MAP_SIZE / 2 >= t.top && MAP_SIZE / 2 < t.top + 256);
+  assert.ok(centre.url.endsWith(`/${tx}`));
+});
+
+test('the map wraps east-west instead of asking for tiles that do not exist', () => {
+  const n = 2 ** MAP_ZOOM;
+  for (const t of planMapPicture([179.9999, 10]).tiles) {
+    const x = Number(t.url.split('/').pop());
+    assert.ok(x >= 0 && x < n, t.url);
+  }
+});
+
+test('the stitched picture is a plain JPEG of the planned size', async () => {
+  const tile = await sharp({ create: { width: 256, height: 256, channels: 3, background: '#335533' } }).jpeg().toBuffer();
+  const asked = [];
+  const out = await fetchMapPicture(PIN, { timeoutMs: 2000, fetch: async (url) => { asked.push(String(url)); return new Response(tile); } });
+  assert.equal(sniffImage(out), 'image/jpeg');
+  const meta = await sharp(out).metadata();
+  assert.equal(meta.width, MAP_SIZE); assert.equal(meta.height, MAP_SIZE);
+  assert.deepEqual(asked.sort(), planMapPicture(PIN).tiles.map((t) => t.url).sort());
+});
+
+test('a failed or junk tile means no map picture, never a failed request', async () => {
+  const quiet = console.error; console.error = () => {};
+  try {
+    assert.equal(await fetchMapPicture(PIN, { timeoutMs: 2000, fetch: async () => new Response('no', { status: 404 }) }), null);
+    assert.equal(await fetchMapPicture(PIN, { timeoutMs: 2000, fetch: async () => new Response('<html>not a tile</html>') }), null);
+    assert.equal(await fetchMapPicture(PIN, { timeoutMs: 2000, fetch: async () => { throw new Error('offline'); } }), null);
+  } finally { console.error = quiet; }
 });
 
 /* ============================== the builder's "Your AI photos" list ============================== */

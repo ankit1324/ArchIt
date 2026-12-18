@@ -9,8 +9,9 @@ import {
   toAiPhotoItem,
   type AiPhotoRow,
 } from "@/lib/ai-photos";
+import { fetchMapPicture } from "@/lib/ai-photos-map";
 import { buildRenderPrompt } from "@/lib/ai-render/prompt";
-import { MAX_IMAGE_BYTES, parseRenderRequest } from "@/lib/ai-render/request";
+import { MAX_IMAGE_BYTES, parseRenderRequest, type RenderPicture } from "@/lib/ai-render/request";
 import { db } from "@/lib/db";
 import { afterResponse, notifyAiPhotoRequested } from "@/lib/notify";
 import { sanitizeImage } from "@/lib/image-sanitize";
@@ -18,16 +19,21 @@ import { readBodyCapped } from "@/lib/request";
 
 /**
  * AI photo requests. Nothing is generated here: a request stores the builder's
- * picture and the written brief for an admin, who makes the photograph and
- * attaches it (see app/api/admin/ai-photos). The requester polls GET for it.
+ * pictures (the view to paint, plus the same house from other angles), a
+ * satellite picture of the spot when the design is pinned on the map, and the
+ * written brief. An admin makes the photograph from those and attaches it (see
+ * app/api/admin/ai-photos). The requester polls GET for it.
  *
  * GET  -> { items }              my requests, newest first
  * POST -> { id, status } (201)   ask for a photo of this view
  */
 
 const DAY_MS = 24 * 60 * 60_000;
-// base64 inflates the picture by a third; the rest of the body is a few hundred bytes
+// base64 inflates the pictures by a third; the rest of the body is a few hundred
+// bytes. One cap for all of them together: Vercel refuses bodies over 4.5 MB.
 const MAX_BODY_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 16 * 1024;
+// the map picture is a help, not a requirement: never keep someone waiting on it
+const MAP_TIMEOUT_MS = 6000;
 const LIST_COLUMNS = "id, status, design_name, created_at, completed_at, admin_note, result_path";
 
 const fail = (status: number, error: string, message: string) =>
@@ -100,20 +106,37 @@ export async function POST(request: Request) {
     return fail(429, "rate_limited", `You can ask for ${MAX_REQUESTS_PER_DAY} AI photos a day. Try again tomorrow.`);
   }
 
-  // re-encode: admins download and open this file, so keep pixels only
-  let picture: Buffer;
+  // re-encode: admins download and open these files, so keep pixels only
+  const sent: RenderPicture[] = [brief, ...brief.extras];
+  let pictures: { path: string; body: Buffer; mime: string }[];
   try {
-    picture = await sanitizeImage(Buffer.from(brief.imageBase64, "base64"), brief.mime);
+    pictures = await Promise.all(
+      sent.map(async (p) => ({
+        path: `in/${crypto.randomUUID()}.${extForMime(p.mime)}`,
+        body: await sanitizeImage(Buffer.from(p.imageBase64, "base64"), p.mime),
+        mime: p.mime,
+      })),
+    );
   } catch {
     return fail(400, "invalid", "That picture could not be read.");
   }
+  // where the design is pinned, seen from above: the real street and neighbours
+  if (brief.pin) {
+    const map = await fetchMapPicture(brief.pin, { fetch, timeoutMs: MAP_TIMEOUT_MS });
+    if (map) pictures.push({ path: `map/${crypto.randomUUID()}.jpg`, body: map, mime: "image/jpeg" });
+  }
+  const hasMap = pictures.length > sent.length;
+  const paths = pictures.map((p) => p.path);
+  // don't leave pictures nobody will ever look at
+  const discard = () => db.storage.from(AI_PHOTOS_BUCKET).remove(paths);
 
-  const inputPath = `in/${crypto.randomUUID()}.${extForMime(brief.mime)}`;
-  const upload = await db.storage
-    .from(AI_PHOTOS_BUCKET)
-    .upload(inputPath, picture, { contentType: brief.mime, upsert: false });
-  if (upload.error) {
-    console.error("POST /api/ai-photos upload failed:", upload.error.message);
+  const uploads = await Promise.all(
+    pictures.map((p) => db.storage.from(AI_PHOTOS_BUCKET).upload(p.path, p.body, { contentType: p.mime, upsert: false })),
+  );
+  const failed = uploads.find((u) => u.error);
+  if (failed?.error) {
+    console.error("POST /api/ai-photos upload failed:", failed.error.message);
+    await discard();
     return fail(500, "internal", "Could not send your request. Try again.");
   }
 
@@ -123,15 +146,16 @@ export async function POST(request: Request) {
       user_id: userId,
       design_name: designName,
       place: brief.place ?? null,
-      brief: { style: brief.style, floors: brief.floors, facing: brief.facing ?? null, time: brief.time },
-      prompt: buildRenderPrompt(brief),
-      input_path: inputPath,
+      brief: { style: brief.style, floors: brief.floors, facing: brief.facing ?? null, time: brief.time, pin: brief.pin ?? null },
+      prompt: buildRenderPrompt(brief, { extraViews: brief.extras.length, map: hasMap }),
+      input_path: paths[0],
+      extra_paths: paths.slice(1, sent.length),
+      map_path: hasMap ? paths[paths.length - 1] : null,
     })
     .select("id")
     .single<{ id: string }>();
   if (error || !data) {
-    // don't leave a picture nobody will ever look at
-    await db.storage.from(AI_PHOTOS_BUCKET).remove([inputPath]);
+    await discard();
     // the database enforces the caps too (a parallel request can pass the
     // checks above): same answers, from the trigger in the migration
     const msg = error?.message ?? "";

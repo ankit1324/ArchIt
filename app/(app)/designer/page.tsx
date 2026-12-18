@@ -647,6 +647,7 @@ export default function DesignerPage() {
           unit={builderSetup.unit}
           budget={builderSetup.budget}
           place={current?.place}
+          pin={current && hasLocation(current.plotCenter[0], current.plotCenter[1]) ? current.plotCenter : undefined}
           designName={current?.name ?? builderSetup.name}
           facing={builderSetup.facing}
           existingDesign={current?.design}
