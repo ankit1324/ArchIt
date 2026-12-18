@@ -51,12 +51,12 @@ export const PUBLIC_COLUMNS =
 // Same set plus user_id and the moderation status, for selects that need to
 // derive ownership server-side. user_id is used to compute the `mine` flag and
 // is stripped before the row is returned — it must never appear in a response
-// body (rowToListing drops it). status is only echoed to the lister
-// (listingForViewer), since everyone else only ever sees live rows.
+// body (rowToListing drops it). status and listing_paid are only echoed to the
+// lister (listingForViewer), since everyone else only ever sees live rows.
 // design_id / default_view ride along so routes can apply the attached-design
 // rules (lib/listing-presentation.ts presentListing) before anything reaches
 // the client: visitors only see a design while it is published.
-export const OWNED_COLUMNS = `${PUBLIC_COLUMNS}, user_id, status, design_id, default_view`;
+export const OWNED_COLUMNS = `${PUBLIC_COLUMNS}, user_id, status, listing_paid, design_id, default_view`;
 
 export type PublicPropertyRow = Omit<PropertyRow, "owner">;
 
@@ -84,18 +84,27 @@ export interface PropertyRow {
   featured: boolean;
   /** moderation state; public queries only return 'live' (lib/moderation.ts) */
   status: ListingStatus;
+  /**
+   * the ₹50 listing fee is paid (or the row predates it). Set by the
+   * listing_fee purchase and by POST while payments are off; never by
+   * listingToRow or a PUT.
+   */
+  listing_paid: boolean;
   /** attached design; set by the routes after validation, never by listingToRow */
   design_id: string | null;
   /** what the listing opens on; set by the routes, never by listingToRow */
   default_view: ListingView;
 }
 
-// user_id and status deliberately excluded: routes stamp them server-side,
-// never from the client body. design_id / default_view are excluded too: the
+// user_id, status and listing_paid deliberately excluded: routes stamp them
+// server-side, never from the client body. design_id / default_view are excluded too: the
 // listing routes write them after validateListingWrite (absent = keep).
 export function listingToRow(
   l: Omit<Listing, "id" | "designId">,
-): Omit<PropertyRow, "id" | "user_id" | "status" | "design_id" | "default_view"> {
+): Omit<
+  PropertyRow,
+  "id" | "user_id" | "status" | "listing_paid" | "design_id" | "default_view"
+> {
   return {
     building_name: l.buildingName ?? null,
     owner: l.owner ?? null,
@@ -210,7 +219,8 @@ export function rowToListing(r: PublicPropertyRow): Listing {
 
 /**
  * rowToListing plus the viewer-specific fields: `mine`, and — for the lister
- * only — the moderation `status` of a listing that isn't live yet.
+ * only — the moderation `status` of a listing that isn't live yet and whether
+ * its ₹50 listing fee is settled.
  */
 export function listingForViewer(
   r: PublicPropertyRow,
@@ -219,6 +229,7 @@ export function listingForViewer(
   const mine = ownsRow(r, userId);
   const listing: Listing = { ...rowToListing(r), mine };
   if (mine && r.status && r.status !== "live") listing.status = r.status;
+  if (mine) listing.listingPaid = r.listing_paid === true;
   return listing;
 }
 

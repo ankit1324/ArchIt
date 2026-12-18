@@ -8,7 +8,8 @@ import { paiseToRupees, verifyWebhookSignature } from "../lib/youpi-signature.ts
 
 const SECRET = "whsec_test_9f82b71e";
 const BODY = JSON.stringify({
-  event: "SUCCESS",
+  event: "OBSERVED_SUCCESS",
+  method: "UPI",
   paymentId: "c7942127-14e3-469a-9e4a-9359a16f903a",
   orderId: "contact_owner_m1abc_9f3a2c1d",
   amount: "50.00",

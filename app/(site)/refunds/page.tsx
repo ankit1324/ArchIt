@@ -91,6 +91,11 @@ export default function RefundsPage() {
             </p>
             <ul className="mt-4 list-disc space-y-2.5 pl-5 marker:text-accent">
               <li>
+                <strong className="font-semibold text-ink">Listing Fee</strong> — ₹
+                {FEES.listing_fee / 100}, lets one of your listings be
+                reviewed and, once approved, appear on the map.
+              </li>
+              <li>
                 <strong className="font-semibold text-ink">Contact Unlock</strong> — ₹
                 {FEES.contact_owner / 100}, reveals one listing owner&rsquo;s
                 contact details to your account.

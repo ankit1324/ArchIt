@@ -22,16 +22,25 @@ export interface ListingStatusView {
   note: string | null;
   /** only live listings have a public /property/:id page */
   isPublic: boolean;
+  /** the lister still owes the listing fee: show the Pay button */
+  needsFee: boolean;
 }
 
 /**
  * status → badge + help text. Anything unrecognised (null from an old row, a
  * status added later) is shown as "In review": never claim a listing is public
  * unless the row says 'live'.
+ *
+ * `awaitingFee` is the formatted listing fee (feeLabel("listing_fee"), e.g.
+ * "₹50"), passed only when the paywall is on and the lister has not paid. It
+ * turns an in-review listing into "Awaiting ₹50 listing fee": an admin cannot
+ * approve it until the fee is paid. The amount comes from the caller so it is
+ * never hard-coded here.
  */
 export function listingStatusView(
   status: string | null | undefined,
   reviewNote?: string | null,
+  awaitingFee?: string | null,
 ): ListingStatusView {
   if (status === "live") {
     return {
@@ -40,6 +49,7 @@ export function listingStatusView(
       help: "Approved and visible to everyone on the map.",
       note: null,
       isPublic: true,
+      needsFee: false,
     };
   }
   if (status === "rejected") {
@@ -49,6 +59,17 @@ export function listingStatusView(
       help: "Only you can see it. Edit it on the map to send it back for review.",
       note: reviewNote?.trim() || null,
       isPublic: false,
+      needsFee: false,
+    };
+  }
+  if (awaitingFee) {
+    return {
+      label: `Awaiting ${awaitingFee} listing fee`,
+      tone: "review",
+      help: `Pay the ${awaitingFee} listing fee to send it for review. Only you can see it until then.`,
+      note: null,
+      isPublic: false,
+      needsFee: true,
     };
   }
   // pending, or unknown. A stale review_note from an earlier rejection is not
@@ -59,6 +80,7 @@ export function listingStatusView(
     help: "Only you can see it until an admin approves it.",
     note: null,
     isPublic: false,
+    needsFee: false,
   };
 }
 

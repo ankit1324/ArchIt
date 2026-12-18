@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createPurchaseRecorder, SETTLE_ATTEMPTS } from "../lib/record-purchase.ts";
+import { baseOrderId, createPurchaseRecorder, SETTLE_ATTEMPTS } from "../lib/record-purchase.ts";
 
 const PAYMENT_ID = "pay_1";
 const ORDER_ID = "builder_unlock_abc_123";
@@ -9,7 +9,8 @@ const ORDER_ID = "builder_unlock_abc_123";
 function payment(overrides = {}) {
   return {
     orderId: ORDER_ID,
-    status: "SUCCESS",
+    status: "OBSERVED_SUCCESS",
+    method: "UPI",
     amountPaise: "200000",
     currency: "INR",
     metadata: { purpose: "builder_unlock", userId: "user_a", ref: "" },
@@ -35,8 +36,14 @@ function orderFor(p) {
 /** A recorder wired to in-memory fakes; `calls` records every side effect. */
 function harness({
   payments = [payment()],
+  // the payment id the recorder is expected to ask the gateway for
+  paymentId = PAYMENT_ID,
   insertError = null,
   grantError = null,
+  listingError = null,
+  markError = null,
+  // (query) → the payment_orders row for that lookup; defaults to the order of `payments.at(-1)`
+  orderFor: lookup = null,
   order = undefined,
   orderError = null,
   recorded = 0,
@@ -46,6 +53,8 @@ function harness({
     fetch: 0,
     inserts: [],
     grants: [],
+    listingGrants: [],
+    marked: [],
     reports: [],
     sleeps: 0,
     orderLookups: [],
@@ -53,15 +62,25 @@ function harness({
   };
   const recorder = createPurchaseRecorder({
     async fetchPayment(id) {
-      assert.equal(id, PAYMENT_ID);
+      assert.equal(id, paymentId);
       const p = payments[Math.min(calls.fetch, payments.length - 1)];
       calls.fetch += 1;
       return p;
     },
-    async loadOrder(id) {
-      calls.orderLookups.push(id);
+    async loadOrder(q) {
+      calls.orderLookups.push(q);
       if (orderError) return { data: null, error: orderError };
+      if (lookup) return { data: lookup(q), error: null };
       return { data: order === undefined ? orderFor(payments.at(-1)) : order, error: null };
+    },
+    async markOrderRecorded(orderId) {
+      calls.marked.push(orderId);
+      if (markError instanceof Error) throw markError;
+      return { error: markError };
+    },
+    async grantListingPaid(propertyId, userId) {
+      calls.listingGrants.push({ propertyId, userId });
+      return { error: listingError };
     },
     async countRecorded(id) {
       calls.ledgerLookups.push(id);
@@ -117,6 +136,8 @@ test("refuses (and pages) when the gateway hides metadata", async () => {
   });
   assert.equal(calls.inserts.length, 0);
   assert.equal(calls.reports[0].kind, "payment_metadata_missing");
+  assert.match(calls.reports[0].message, /YOUPI_MERCHANT_KEY/);
+  assert.doesNotMatch(calls.reports[0].message, /WEBHOOK_SECRET/);
 });
 
 test("refuses a purpose outside the fee table", async () => {
@@ -266,9 +287,11 @@ test("onRecorded fires once per new payment, not on a same-payment retry", async
     createPurchaseRecorder({
       fetchPayment: async () => payment(),
       loadOrder: async () => ({ data: orderFor(payment()), error: null }),
+      markOrderRecorded: async () => ({ error: null }),
       countRecorded: async () => ({ count: 0, error: null }),
       insertPurchase: async () => ({ error: insertError }),
       grantFeatured: async () => ({ error: null }),
+      grantListingPaid: async () => ({ error: null }),
       report() {},
       onRecorded: (row) => {
         seen.push(row.payment_id);
@@ -287,9 +310,11 @@ test("a throwing onRecorded hook never fails the purchase", async () => {
   const recorder = createPurchaseRecorder({
     fetchPayment: async () => payment(),
     loadOrder: async () => ({ data: orderFor(payment()), error: null }),
+    markOrderRecorded: async () => ({ error: null }),
     countRecorded: async () => ({ count: 0, error: null }),
     insertPurchase: async () => ({ error: null }),
     grantFeatured: async () => ({ error: null }),
+    grantListingPaid: async () => ({ error: null }),
     report() {},
     onRecorded() {
       throw new Error("resend down");
@@ -307,7 +332,7 @@ test("refuses a payment with no payment_orders row", async () => {
     error: "no order for payment",
     status: 400,
   });
-  assert.deepEqual(calls.orderLookups, [PAYMENT_ID]);
+  assert.deepEqual(calls.orderLookups, [{ paymentId: PAYMENT_ID, orderId: ORDER_ID }]);
   assert.equal(calls.inserts.length, 0);
   assert.equal(calls.grants.length, 0);
   assert.deepEqual(
@@ -381,5 +406,219 @@ test("the ledger row carries the order id from payment_orders", async () => {
   const { recordPurchase, calls } = harness();
   assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
   assert.equal(calls.inserts[0].order_id, ORDER_ID);
-  assert.deepEqual(calls.orderLookups, [PAYMENT_ID]);
+  assert.deepEqual(calls.orderLookups, [{ paymentId: PAYMENT_ID, orderId: ORDER_ID }]);
+});
+
+// --- the paid rule: UPI money only ------------------------------------------
+
+test("SUCCESS never grants, on a COD/counter or a UPI method alike", async () => {
+  for (const method of ["COD", "CASH_COUNTER", "CARD_COUNTER", "UPI"]) {
+    const { recordPurchase, calls } = harness({ payments: [payment({ status: "SUCCESS", method })] });
+    assert.deepEqual(
+      await recordPurchase(PAYMENT_ID, "user_a"),
+      { error: "payment not completed", status: 402 },
+      method,
+    );
+    assert.equal(calls.inserts.length, 0, method);
+    assert.equal(calls.marked.length, 0, method);
+  }
+});
+
+test("OBSERVED_SUCCESS or RECONCILED on a method other than UPI never grants", async () => {
+  for (const status of ["OBSERVED_SUCCESS", "RECONCILED"]) {
+    for (const method of ["MANUAL_UPI", "COD", undefined]) {
+      const { recordPurchase, calls } = harness({ payments: [payment({ status, method })] });
+      assert.equal((await recordPurchase(PAYMENT_ID, "user_a"))?.status, 402, `${status} ${method}`);
+      assert.equal(calls.inserts.length, 0, `${status} ${method}`);
+    }
+  }
+});
+
+test("RECONCILED over UPI grants", async () => {
+  const { recordPurchase, calls } = harness({ payments: [payment({ status: "RECONCILED" })] });
+  assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+  assert.equal(calls.inserts.length, 1);
+});
+
+test("a RECONCILED payment after OBSERVED_SUCCESS is an idempotent no-op", async () => {
+  // the same payment id, recorded on its first (OBSERVED_SUCCESS) sighting, is
+  // seen again once the bank statement matches it
+  const dup = {
+    code: "23505",
+    message: 'duplicate key value violates unique constraint "purchases_payment_id_key"',
+  };
+  const first = harness();
+  assert.equal(await first.recordPurchase(PAYMENT_ID, null, { poll: false }), null);
+  assert.equal(first.calls.inserts.length, 1);
+
+  const later = harness({ payments: [payment({ status: "RECONCILED" })], insertError: dup });
+  assert.equal(await later.recordPurchase(PAYMENT_ID, null, { poll: false }), null);
+  assert.equal(later.calls.reports.length, 0, "not a duplicate charge");
+});
+
+test("MANUAL_REVIEW is held: 202, paged once, nothing recorded", async () => {
+  const { recordPurchase, calls } = harness({ payments: [payment({ status: "MANUAL_REVIEW" })] });
+  assert.deepEqual(await recordPurchase(PAYMENT_ID, null, { poll: false }), {
+    error: "payment under review",
+    status: 202,
+  });
+  assert.equal(calls.inserts.length, 0);
+  assert.equal(calls.marked.length, 0);
+  assert.deepEqual(
+    calls.reports.map((r) => r.kind),
+    ["payment_manual_review"],
+  );
+  assert.equal(calls.reports[0].context.paymentId, PAYMENT_ID);
+  assert.equal(calls.fetch, 1, "MANUAL_REVIEW is not a pending status to poll");
+});
+
+// --- restarted payments: new payment id, same order, optional -R<n> ---------
+
+test("baseOrderId strips only a trailing -R<n>", () => {
+  assert.equal(baseOrderId("builder_unlock_abc_123-R1"), "builder_unlock_abc_123");
+  assert.equal(baseOrderId("builder_unlock_abc_123-R12"), "builder_unlock_abc_123");
+  assert.equal(baseOrderId("builder_unlock_abc_123"), "builder_unlock_abc_123");
+  assert.equal(baseOrderId("order-R1-x"), "order-R1-x");
+});
+
+test("a restarted payment is found by the stripped order id and recorded under its own id", async () => {
+  const RESTARTED = "pay_restarted";
+  const stored = orderFor(payment()); // payment_orders has the bare id (and the ORIGINAL payment id)
+  const { recordPurchase, calls } = harness({
+    paymentId: RESTARTED,
+    payments: [payment({ orderId: `${ORDER_ID}-R1` })],
+    // by payment id: nothing (a new payment); by order id: the row
+    orderFor: (q) => (q.orderId === ORDER_ID ? stored : null),
+  });
+  assert.equal(await recordPurchase(RESTARTED, "user_a"), null);
+  assert.deepEqual(calls.orderLookups, [{ paymentId: RESTARTED, orderId: ORDER_ID }]);
+  assert.equal(calls.inserts.length, 1);
+  assert.equal(calls.inserts[0].payment_id, RESTARTED, "the ledger keeps the paid payment's id");
+  assert.equal(calls.inserts[0].order_id, ORDER_ID, "and the order's bare id");
+  assert.deepEqual(calls.marked, [ORDER_ID]);
+  assert.equal(calls.reports.length, 0);
+});
+
+test("a restarted payment that disagrees with its order is still refused", async () => {
+  const stored = orderFor(payment());
+  const cases = {
+    user_id: payment({ orderId: `${ORDER_ID}-R1`, metadata: { purpose: "builder_unlock", userId: "user_b", ref: "" } }),
+    amount: payment({ orderId: `${ORDER_ID}-R1`, amountPaise: "100" }),
+    order_id: payment({ orderId: "builder_unlock_other_999-R1" }),
+  };
+  for (const [field, restarted] of Object.entries(cases)) {
+    const { recordPurchase, calls } = harness({
+      payments: [restarted],
+      // the order row only answers to ORDER_ID, as in the database
+      orderFor: (q) => (q.orderId === ORDER_ID ? stored : null),
+    });
+    const result = await recordPurchase(PAYMENT_ID, null, { poll: false });
+    assert.equal(calls.inserts.length, 0, field);
+    assert.equal(result?.status, 400, field);
+  }
+});
+
+// --- markOrderRecorded -------------------------------------------------------
+
+test("a new ledger row marks its order recorded", async () => {
+  const { recordPurchase, calls } = harness();
+  assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+  assert.deepEqual(calls.marked, [ORDER_ID]);
+});
+
+test("a same-payment retry marks the order recorded too", async () => {
+  const { recordPurchase, calls } = harness({
+    insertError: {
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "purchases_payment_id_key"',
+    },
+  });
+  assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+  assert.deepEqual(calls.marked, [ORDER_ID]);
+});
+
+test("a duplicate charge does not mark the order recorded", async () => {
+  const { recordPurchase, calls } = harness({
+    insertError: {
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "purchases_one_time"',
+    },
+  });
+  assert.equal((await recordPurchase(PAYMENT_ID, "user_a"))?.status, 409);
+  assert.deepEqual(calls.marked, []);
+});
+
+test("a failing markOrderRecorded never fails the purchase", async () => {
+  for (const markError of [{ message: "db down" }, new Error("boom")]) {
+    const { recordPurchase, calls } = harness({ markError });
+    assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+    assert.equal(calls.inserts.length, 1);
+    assert.equal(calls.reports.length, 0);
+  }
+});
+
+// --- listing_fee -------------------------------------------------------------
+
+const listingFee = (overrides = {}) =>
+  payment({
+    orderId: "listing_fee_abc_123",
+    amountPaise: "5000",
+    metadata: { purpose: "listing_fee", userId: "user_a", ref: "prop_7" },
+    ...overrides,
+  });
+
+test("a listing fee marks the payer's own listing paid, and nothing else", async () => {
+  const { recordPurchase, calls } = harness({ payments: [listingFee()] });
+  assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+  assert.deepEqual(calls.listingGrants, [{ propertyId: "prop_7", userId: "user_a" }]);
+  assert.deepEqual(calls.grants, [], "not a featured boost");
+  assert.equal(calls.inserts[0].purpose, "listing_fee");
+  assert.equal(calls.inserts[0].ref, "prop_7");
+});
+
+test("a same-payment retry re-applies the listing-paid flip", async () => {
+  const { recordPurchase, calls } = harness({
+    payments: [listingFee()],
+    insertError: {
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "purchases_payment_id_key"',
+    },
+  });
+  assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+  assert.deepEqual(calls.listingGrants, [{ propertyId: "prop_7", userId: "user_a" }]);
+});
+
+test("a failed listing-paid flip still records the purchase but pages", async () => {
+  const { recordPurchase, calls } = harness({
+    payments: [listingFee()],
+    listingError: { message: "timeout" },
+  });
+  assert.equal(await recordPurchase(PAYMENT_ID, "user_a"), null);
+  assert.equal(calls.inserts.length, 1);
+  assert.equal(calls.reports[0].kind, "entitlement_failed");
+  assert.match(calls.reports[0].message, /Listing-fee/);
+});
+
+test("a second listing fee for the same listing is paged as a duplicate charge", async () => {
+  const { recordPurchase, calls } = harness({
+    payments: [listingFee()],
+    insertError: {
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "purchases_listing_ref"',
+    },
+  });
+  assert.equal((await recordPurchase(PAYMENT_ID, "user_a"))?.status, 409);
+  assert.equal(calls.reports[0].kind, "duplicate_charge");
+  assert.deepEqual(calls.listingGrants, []);
+});
+
+test("applyEntitlement handles listing_fee for the reconciler", async () => {
+  const ok = harness();
+  assert.equal(await ok.applyEntitlement("listing_fee", "u", "p"), true);
+  assert.deepEqual(ok.calls.listingGrants, [{ propertyId: "p", userId: "u" }]);
+  assert.equal(await ok.applyEntitlement("listing_fee", "u", null), true, "no ref: nothing to flip");
+  assert.equal(ok.calls.listingGrants.length, 1);
+
+  const bad = harness({ listingError: { message: "nope" } });
+  assert.equal(await bad.applyEntitlement("listing_fee", "u", "p"), false);
 });

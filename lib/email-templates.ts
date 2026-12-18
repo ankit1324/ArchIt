@@ -28,6 +28,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   featured_property: "Featured listing boost",
   builder_unlock: "ArchIt Designer — full builder suite",
   template_unlock: "Designer template",
+  listing_fee: "Property listing fee",
 };
 
 export function purposeLabel(purpose: string): string {

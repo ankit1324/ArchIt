@@ -578,8 +578,10 @@ export default function AddPropertyForm({
           : editing
             ? "Save changes"
             : featured
-              ? `Pay ${feeLabel("featured_property")} & save featured property`
-              : "Save property — free"}
+              ? `Save featured property — ${feeLabel("listing_fee")} + ${feeLabel("featured_property")}`
+              : PAYWALL_ENABLED
+                ? `Save property — ${feeLabel("listing_fee")} to list`
+                : "Save property — free"}
       </button>
     </section>
   );

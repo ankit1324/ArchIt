@@ -10,7 +10,7 @@ function install({ outcome }) {
     Youpi: {
       pay(options) {
         setTimeout(() => {
-          if (outcome === "success") options.onSuccess({ status: "SUCCESS" });
+          if (outcome === "success") options.onSuccess({ status: "OBSERVED_SUCCESS" });
           else {
             options.onCancelled({ status: "CANCELLED" });
             options.onClose();

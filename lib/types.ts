@@ -50,6 +50,12 @@ export interface Listing {
    * not live ('pending' review or 'rejected'). Absent means live.
    */
   status?: "pending" | "rejected";
+  /**
+   * Lister only: whether the ₹50 listing fee is settled (or the listing
+   * predates the fee / was made while payments were off). Server-computed from
+   * properties.listing_paid, never taken from a request body.
+   */
+  listingPaid?: boolean;
   /** attached ArchIt design; visitors only see it while it is published */
   designId?: string;
   /** snapshot of the attached design (published only) */

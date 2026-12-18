@@ -91,3 +91,17 @@ test("AI photo emails escape design names and notes in HTML", () => {
     assert.ok(m.text.includes(evil));
   }
 });
+
+test("a listing-fee receipt names the listing and the fee", () => {
+  const m = receiptEmail({
+    purpose: "listing_fee",
+    amountPaise: 5000,
+    paymentId: "pay_9",
+    orderId: "listing_fee_abc",
+    itemName: "Sukhna View",
+    paidAt: new Date("2026-12-10T10:00:00Z"),
+    siteUrl: "https://example.test",
+  });
+  assert.match(m.subject, /₹50/);
+  assert.ok(m.text.includes("Property listing fee — Sukhna View"));
+});

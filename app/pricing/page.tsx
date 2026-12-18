@@ -8,7 +8,7 @@ import { PAYWALL_ENABLED } from "@/lib/paywall";
 export const metadata: Metadata = {
   title: "Pricing",
   description: PAYWALL_ENABLED
-    ? "Browsing and listing on ArchIt are free. Pay once, by UPI, only for what you unlock."
+    ? "Browsing on ArchIt is free. Pay once, by UPI, only for what you list or unlock."
     : "Everything on ArchIt is free right now: the 3D builder, premium templates and owner contacts.",
 };
 
@@ -20,6 +20,12 @@ const PLANS: Array<{
   /** copy while the paywall is off, where `body` talks about selling it */
   freeBody?: string;
 }> = [
+  {
+    purpose: "listing_fee",
+    name: "List a property",
+    unit: "per listing",
+    body: "Send one property for review. An admin approves it after the fee is paid, and it then appears on the map for everyone.",
+  },
   {
     purpose: "contact_owner",
     name: "Contact unlock",
@@ -51,8 +57,10 @@ const PLANS: Array<{
 
 const FREE = [
   "Browsing the 3D property map and every listing's details",
-  "Listing your own property",
 ];
+
+/** Listing is only free while the paywall is off. */
+const FREE_WHILE_UNPAID = ["Listing your own property"];
 
 // The landing's starter-card tints, cycled so neighbouring cards differ.
 const TINTS = ["bg-[#f0f0e7]", "bg-[#eee5d9]", "bg-[#e7ece4]", "bg-paper-soft"];
@@ -62,9 +70,12 @@ const LINK =
 
 export default function PricingPage() {
   // Paywall off: same page, every unlock shown as free. Featuring is hidden in
-  // the app while it's off, so it's left out here too. Prices come back with
-  // PAYWALL_ENABLED.
-  const plans = PAYWALL_ENABLED ? PLANS : PLANS.filter((p) => p.purpose !== "featured_property");
+  // the app while it's off, so it's left out here too, and listing is free (it
+  // moves to "Always free"). Prices come back with PAYWALL_ENABLED.
+  const plans = PAYWALL_ENABLED
+    ? PLANS
+    : PLANS.filter((p) => p.purpose !== "featured_property" && p.purpose !== "listing_fee");
+  const alwaysFree = PAYWALL_ENABLED ? FREE : [...FREE, ...FREE_WHILE_UNPAID];
   return (
     <div className="flex min-h-full flex-col bg-paper text-ink">
       <Navbar />
@@ -149,7 +160,7 @@ export default function PricingPage() {
             Always free
           </h2>
           <ul className="text-[15px] leading-relaxed text-ink">
-            {FREE.map((f) => (
+            {alwaysFree.map((f) => (
               <li key={f} className="flex gap-4 border-b border-line py-4 first:pt-1">
                 <span aria-hidden="true" className="text-accent">+</span>
                 {f}

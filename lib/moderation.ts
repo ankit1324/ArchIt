@@ -188,6 +188,21 @@ export function validateReportDecision(v: unknown) {
   return validateDecision(v, REPORT_ACTIONS);
 }
 
+/**
+ * Why an admin may not approve this listing right now, or null when they may.
+ * With the paywall on, a listing goes live only after its ₹50 listing fee is
+ * paid (properties.listing_paid). Reject is never blocked, so the queue can
+ * always be cleared. Listings made while payments were off, and the ones that
+ * predate the fee, carry listing_paid = true.
+ */
+export function approvalBlockedReason(input: {
+  paywallEnabled: boolean;
+  listingPaid: boolean | null | undefined;
+}): string | null {
+  if (!input.paywallEnabled) return null;
+  return input.listingPaid === true ? null : "listing fee not paid";
+}
+
 // ---------------------------------------------------------------------------
 // Admin identity
 // ---------------------------------------------------------------------------

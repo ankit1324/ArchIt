@@ -277,7 +277,6 @@ export default async function PropertyPage({ params }: Props) {
               {PAYWALL_ENABLED ? (
                 <>
                   See it in 3D on the map and unlock the owner&apos;s contact for {feeLabel("contact_owner")}.
-                  Listing is free; you only pay to reach the owner.
                 </>
               ) : (
                 <>See it in 3D on the map and get the owner&apos;s contact. Free to sign up.</>
@@ -310,7 +309,7 @@ export default async function PropertyPage({ params }: Props) {
               Have a property{city ? ` in ${city}` : ""}?
             </h2>
             <p className="mt-2 text-[14px] leading-relaxed text-ink-soft">
-              List it free on ArchIt and let buyers explore it on the 3D map.
+              List it on ArchIt{PAYWALL_ENABLED ? ` for ${feeLabel("listing_fee")}` : " free"} and let buyers explore it on the 3D map.
             </p>
           </div>
           {/* /find is where "+ Add property" lives; signed-out visitors sign in first. */}
@@ -319,7 +318,7 @@ export default async function PropertyPage({ params }: Props) {
             prefetch={false}
             className={`inline-flex min-h-11 shrink-0 items-center gap-6 rounded-[5px] border border-line-strong px-5 py-3 text-[13px] font-semibold text-ink transition-colors hover:border-ink ${FOCUS}`}
           >
-            List your property free <span aria-hidden>↗</span>
+            List your property{PAYWALL_ENABLED ? "" : " free"} <span aria-hidden>↗</span>
           </Link>
         </section>
       </main>

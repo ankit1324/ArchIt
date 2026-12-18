@@ -2,6 +2,7 @@ import { FEES, type FeePurpose } from "./fees.ts";
 import {
   checkPayment,
   isFeePurpose,
+  MANUAL_REVIEW_STATUS,
   isSamePaymentConflict,
   type PurchaseFailure,
 } from "./payment-validation.ts";
@@ -18,6 +19,8 @@ import {
 export interface GatewayPayment {
   orderId: string;
   status: string;
+  /** UPI | MANUAL_UPI | COD | CASH_COUNTER | CARD_COUNTER; only UPI can be paid. */
+  method?: string;
   /** Paise; the gateway returns it as a string. */
   amountPaise: string | number;
   currency: string;
@@ -40,6 +43,7 @@ type DbError = { code?: string; message: string; details?: string | null };
 export type IncidentKind =
   | "duplicate_charge"
   | "entitlement_failed"
+  | "payment_manual_review"
   | "payment_metadata_missing"
   | "payment_order_missing"
   | "payment_order_mismatch";
@@ -57,14 +61,23 @@ export interface PaymentOrder {
 export interface RecordPurchaseDeps {
   fetchPayment(paymentId: string): Promise<GatewayPayment>;
   /**
-   * The payment_orders row for this payment id (null when there is none).
+   * The payment_orders row for this payment (null when there is none): by
+   * payment_id first, then by `orderId`, which is the gateway's orderId with any
+   * restart suffix (-R<n>) already stripped. A restarted checkout has a new
+   * payment id but the same order, so the second lookup finds it.
    * This is our own record of what was sold, written before the checkout URL
    * reached the browser, so it is independent of anything the gateway echoes.
    */
-  loadOrder(paymentId: string): PromiseLike<{
+  loadOrder(q: { paymentId: string; orderId: string }): PromiseLike<{
     data: PaymentOrder | null;
     error: { message: string } | null;
   }>;
+  /**
+   * Best-effort: mark the payment_orders row `recorded` so the reconciler stops
+   * looking at it. A failure is logged and never fails the purchase (the sweep
+   * would find the ledger row and mark it anyway).
+   */
+  markOrderRecorded(orderId: string): PromiseLike<{ error: { message: string } | null }>;
   /**
    * Ledger rows already holding this payment_id. Consulted only when the order
    * row is missing, so a payment recorded before payment_orders existed stays
@@ -77,6 +90,11 @@ export interface RecordPurchaseDeps {
   insertPurchase(row: LedgerRow): PromiseLike<{ error: DbError | null }>;
   /** Flip properties.featured for (propertyId, owner). Must be idempotent. */
   grantFeatured(
+    propertyId: string,
+    userId: string,
+  ): PromiseLike<{ error: { message: string } | null }>;
+  /** Set properties.listing_paid for (propertyId, owner). Must be idempotent. */
+  grantListingPaid(
     propertyId: string,
     userId: string,
   ): PromiseLike<{ error: { message: string } | null }>;
@@ -107,6 +125,14 @@ export interface RecordOptions {
 /** Re-reads spaced this far apart, at most this many times in total. */
 export const SETTLE_DELAY_MS = 1200;
 export const SETTLE_ATTEMPTS = 3;
+
+/**
+ * "Restart payment" in the YouPI checkout opens a new session with the same
+ * order id plus an -R<n> suffix. Our payment_orders row has the bare id.
+ */
+export function baseOrderId(orderId: string): string {
+  return orderId.replace(/-R\d+$/, "");
+}
 
 function metaString(meta: Record<string, unknown> | undefined, key: string): string {
   const v = meta?.[key];
@@ -157,10 +183,11 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
   /**
    * Apply the side effect a purchase buys, beyond the ledger row itself.
    *
-   * Only featured_property has one: the boost lives in a column on the listing.
-   * Doing it here means the webhook grants it too, so a user who closes the tab
-   * mid-checkout still gets what they paid for. Idempotent, and safe to re-run
-   * on a duplicate-payment retry or from the reconciler.
+   * featured_property and listing_fee have one: the boost and the paid flag
+   * live in columns on the listing. Doing it here means the webhook grants it
+   * too, so a user who closes the tab mid-checkout still gets what they paid
+   * for. Idempotent, and safe to re-run on a duplicate-payment retry or from
+   * the reconciler.
    *
    * Returns false when the grant failed (already reported).
    */
@@ -169,18 +196,36 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
     userId: string,
     ref: string | null,
   ): Promise<boolean> {
-    if (purpose !== "featured_property" || !ref) return true;
-    // scoped to the payer so a purchase can only boost the payer's own listing
-    const { error } = await deps.grantFeatured(ref, userId);
+    if ((purpose !== "featured_property" && purpose !== "listing_fee") || !ref) return true;
+    // scoped to the payer so a purchase can only act on the payer's own listing
+    const { error } =
+      purpose === "featured_property"
+        ? await deps.grantFeatured(ref, userId)
+        : await deps.grantListingPaid(ref, userId);
     if (!error) return true;
     // The ledger row is already written, so the entitlement is provable and the
-    // reconciler will retry the flip. Page anyway: a paid boost is not showing.
+    // reconciler will retry the flip. Page anyway: a paid boost or listing fee
+    // is not showing.
+    const what = purpose === "featured_property" ? "Featured flip" : "Listing-fee flip";
     await deps.report(
       "entitlement_failed",
-      `Featured flip failed for property ${ref} (user ${userId}): ${error.message}`,
+      `${what} failed for property ${ref} (user ${userId}): ${error.message}`,
       { purpose, userId, ref },
     );
     return false;
+  }
+
+  /** Best-effort: the ledger row is the record, the order status only a hint. */
+  async function markRecorded(orderId: string): Promise<void> {
+    try {
+      const { error } = await deps.markOrderRecorded(orderId);
+      if (error) console.error(`could not mark order ${orderId} recorded:`, error.message);
+    } catch (e) {
+      console.error(
+        `could not mark order ${orderId} recorded:`,
+        e instanceof Error ? e.message : e,
+      );
+    }
   }
 
   /**
@@ -190,7 +235,7 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
    * lives in one place.
    *
    * The payment is re-fetched from the gateway with the merchant key and checked
-   * (SUCCESS, right amount, right currency, right order) before anything is
+   * (paid over UPI, right amount, right currency, right order) before anything is
    * granted — a webhook body or a browser claim alone is never trusted.
    *
    * Returns null on success; a duplicate of the *same* payment counts as success.
@@ -204,13 +249,24 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
     options: RecordOptions = {},
   ): Promise<PurchaseFailure | null> {
     const payment = await fetchSettledPayment(paymentId, options.poll ?? true);
+    if (payment.status === MANUAL_REVIEW_STATUS) {
+      // Held, not failed: someone has to look at it in the YouPI admin. Checked
+      // before anything else so it is paged whatever else is wrong with it, and
+      // once per call so a held payment is not forgotten. checkPayment answers
+      // the caller with a 202 below.
+      await deps.report(
+        "payment_manual_review",
+        `Payment ${paymentId} (order ${payment.orderId}) is in MANUAL_REVIEW — check it in the YouPI admin`,
+        { paymentId, orderId: payment.orderId },
+      );
+    }
     const meta = payment.metadata;
     if (!meta) {
       // Public view only: the merchant key was rejected or unset. Without
       // metadata we cannot know who paid for what — refuse rather than guess.
       await deps.report(
         "payment_metadata_missing",
-        `Payment ${paymentId} returned no metadata — check YOUPI_WEBHOOK_SECRET`,
+        `Payment ${paymentId} returned no metadata — check YOUPI_MERCHANT_KEY`,
         { paymentId, orderId: payment.orderId },
       );
       return { error: "payment metadata unavailable", status: 502 };
@@ -239,7 +295,13 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
     // Tie the payment to the order we opened. Metadata and orderId both come
     // back from the gateway; only payment_orders is ours, so every field the
     // ledger row will carry must agree with it.
-    const { data: order, error: orderError } = await deps.loadOrder(paymentId);
+    // A restarted payment has a new payment id but the same order id (plus a
+    // -R<n> suffix), so the order row may only be findable by the bare order id.
+    const gatewayOrderId = baseOrderId(payment.orderId ?? "");
+    const { data: order, error: orderError } = await deps.loadOrder({
+      paymentId,
+      orderId: gatewayOrderId,
+    });
     if (orderError) {
       console.error(`payment_orders lookup failed for ${paymentId}:`, orderError.message);
       return { error: "purchase service unavailable", status: 503 };
@@ -261,7 +323,7 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
       return { error: "no order for payment", status: 400 };
     }
     const disagreement = orderDisagreement(order, {
-      order_id: payment.orderId,
+      order_id: gatewayOrderId,
       user_id: userId,
       purpose,
       ref,
@@ -279,7 +341,8 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
 
     // Confirm the money actually landed, for the right amount, on this order.
     // orderId is ours (payment_orders), so this compares two independent values.
-    const mismatch = checkPayment(payment, {
+    // (the stripped id: the gateway's own has the -R<n> restart suffix)
+    const mismatch = checkPayment({ ...payment, orderId: gatewayOrderId }, {
       orderId,
       purpose,
       paymentId,
@@ -303,6 +366,7 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
       // between the insert and the grant.
       if (isSamePaymentConflict(error)) {
         await applyEntitlement(purpose, userId, ref);
+        await markRecorded(orderId);
         return null;
       }
       // Different payment, same entitlement: the user was charged again for
@@ -328,6 +392,7 @@ export function createPurchaseRecorder(deps: RecordPurchaseDeps) {
     }
 
     await applyEntitlement(purpose, userId, ref);
+    await markRecorded(orderId);
     if (deps.onRecorded) {
       try {
         await deps.onRecorded(row);

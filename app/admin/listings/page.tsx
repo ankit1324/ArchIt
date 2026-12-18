@@ -39,6 +39,7 @@ interface Row {
   kind: string;
   status: string;
   featured: boolean;
+  listing_paid: boolean;
   user_id: string | null;
   created_at: string;
 }
@@ -57,7 +58,7 @@ export default async function AdminListings({
 
   let q = db
     .from("properties")
-    .select("id, building_name, address, city, price, type, kind, status, featured, user_id, created_at")
+    .select("id, building_name, address, city, price, type, kind, status, featured, listing_paid, user_id, created_at")
     .order("created_at", { ascending: false })
     // one extra row tells us whether there is a next page
     .range((filters.page - 1) * ADMIN_PAGE_SIZE, filters.page * ADMIN_PAGE_SIZE);
@@ -140,7 +141,15 @@ export default async function AdminListings({
                     <td className={`${cell} ${num}`}>
                       {l.type === "showcase" ? "—" : `₹${Number(l.price).toLocaleString("en-IN")}`}
                     </td>
-                    <td className={cell}><Badge label={l.status} /></td>
+                    <td className={cell}>
+                      <Badge label={l.status} />
+                      {!l.listing_paid && (
+                        <>
+                          {" "}
+                          <Badge label="unpaid" />
+                        </>
+                      )}
+                    </td>
                     <td className={cell}><UserLink id={l.user_id} /></td>
                     <td className={`${cell} whitespace-nowrap tabular-nums`}>{when(l.created_at)}</td>
                     <td className={cell}>

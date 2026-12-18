@@ -146,6 +146,52 @@ test("featured_property does not depend on the listing status", () => {
   }
 });
 
+// --- listing_fee -----------------------------------------------------------
+
+test("listing_fee accepts the caller's own unpaid listing, in any moderation state", () => {
+  for (const status of ["pending", "rejected", "live"]) {
+    const c = ctx({ property: { userId: ME, hasOwner: false, status, listingPaid: false } });
+    assert.deepEqual(validatePurchaseRef("listing_fee", "prop_1", c), ok, status);
+  }
+});
+
+test("listing_fee requires a ref", () => {
+  const c = ctx({ property: { userId: ME, hasOwner: false, status: "pending", listingPaid: false } });
+  for (const ref of ["", undefined, null]) {
+    assert.deepEqual(validatePurchaseRef("listing_fee", ref, c), {
+      ok: false,
+      error: "property ref required",
+    });
+  }
+});
+
+test("listing_fee rejects a listing that does not exist", () => {
+  assert.deepEqual(validatePurchaseRef("listing_fee", "prop_404", ctx({ property: null })), {
+    ok: false,
+    error: "property not found or not yours",
+  });
+});
+
+test("listing_fee rejects someone else's listing and a legacy one with no lister", () => {
+  // applyEntitlement scopes the flip to the payer: paying for another user's
+  // row would succeed at the gateway and then flip nothing
+  for (const userId of [OTHER, null]) {
+    const c = ctx({ property: { userId, hasOwner: true, status: "pending", listingPaid: false } });
+    assert.deepEqual(validatePurchaseRef("listing_fee", "prop_2", c), {
+      ok: false,
+      error: "property not found or not yours",
+    });
+  }
+});
+
+test("listing_fee is refused once the listing is already paid or grandfathered", () => {
+  const c = ctx({ property: { userId: ME, hasOwner: false, status: "pending", listingPaid: true } });
+  assert.deepEqual(validatePurchaseRef("listing_fee", "prop_1", c), {
+    ok: false,
+    error: "listing fee already paid",
+  });
+});
+
 // --- helpers ---------------------------------------------------------------
 
 test("every failure carries a human-readable error", () => {
@@ -154,6 +200,8 @@ test("every failure carries a human-readable error", () => {
     ["template_unlock", "", ctx()],
     ["featured_property", "p", ctx({ property: null })],
     ["contact_owner", "p", ctx({ property: { userId: ME, hasOwner: true, status: "live" } })],
+    ["listing_fee", "", ctx()],
+    ["listing_fee", "p", ctx({ property: { userId: ME, hasOwner: true, status: "live", listingPaid: true } })],
   ];
   for (const [purpose, ref, c] of cases) {
     const r = validatePurchaseRef(purpose, ref, c);
@@ -163,9 +211,10 @@ test("every failure carries a human-readable error", () => {
   }
 });
 
-test("refIsProperty is true only for the two property-scoped purposes", () => {
+test("refIsProperty is true only for the three property-scoped purposes", () => {
   assert.equal(refIsProperty("featured_property"), true);
   assert.equal(refIsProperty("contact_owner"), true);
+  assert.equal(refIsProperty("listing_fee"), true);
   assert.equal(refIsProperty("builder_unlock"), false);
   assert.equal(refIsProperty("template_unlock"), false);
 });

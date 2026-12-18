@@ -19,7 +19,7 @@ function order(id, attempts = 0) {
 
 /**
  * A reconciler over in-memory fakes. `gateway` maps payment id → status (or an
- * Error to throw), `recorded` is the set of payment ids already in the ledger,
+ * Error to throw, or { status, method }); a bare status string is a UPI payment, `recorded` is the set of payment ids already in the ledger,
  * `record` maps payment id → recordPurchase's result.
  */
 function harness({
@@ -38,6 +38,8 @@ function harness({
   record = {},
   featured = [],
   featuredError = null,
+  // listing_fee purchases (user + listing), and the listings' flags
+  listingFees = [],
   properties = [],
   grantOk = true,
 } = {}) {
@@ -72,7 +74,8 @@ function harness({
       clock.t += gatewayDelayMs;
       const s = gateway[paymentId];
       if (s instanceof Error) throw s;
-      return { status: s ?? "ACTIVE" };
+      if (s && typeof s === "object") return s;
+      return { status: s ?? "ACTIVE", method: "UPI" };
     },
     async recordPurchase(paymentId) {
       calls.records.push(paymentId);
@@ -85,12 +88,14 @@ function harness({
     report(kind, message, context) {
       calls.reports.push({ kind, message, context });
     },
-    async listFeaturedPurchases() {
+    async listFlagPurchases(purpose) {
+      if (purpose === "listing_fee") return { data: listingFees, error: null };
       return { data: featuredError ? null : featured, error: featuredError };
     },
-    async listUnfeatured(ids) {
+    async listUnflagged(purpose, ids) {
       calls.lookups.push(ids);
-      return { data: properties.filter((p) => ids.includes(p.id) && !p.featured), error: null };
+      const flag = purpose === "listing_fee" ? "listing_paid" : "featured";
+      return { data: properties.filter((p) => ids.includes(p.id) && !p[flag]), error: null };
     },
     async applyEntitlement(purpose, userId, ref) {
       calls.grants.push({ purpose, userId, ref });
@@ -229,8 +234,8 @@ test("still pending at the gateway stays open", async () => {
   assert.equal(calls.marks[0].attempts, 1);
 });
 
-test("SUCCESS but unrecorded → recorded through recordPurchase and paged", async () => {
-  const { reconcile, calls } = harness({ orders: [order(1)], gateway: { pay_1: "SUCCESS" } });
+test("OBSERVED_SUCCESS but unrecorded → recorded through recordPurchase and paged", async () => {
+  const { reconcile, calls } = harness({ orders: [order(1)], gateway: { pay_1: "OBSERVED_SUCCESS" } });
   const { summary } = await reconcile();
   assert.equal(summary.repaired, 1);
   assert.deepEqual(calls.records, ["pay_1"]);
@@ -242,10 +247,10 @@ test("SUCCESS but unrecorded → recorded through recordPurchase and paged", asy
   assert.deepEqual(calls.reports[0].context, { orderId: "ord_1", paymentId: "pay_1" });
 });
 
-test("SUCCESS but 409 (entitlement already held) → refund_due, no extra page", async () => {
+test("OBSERVED_SUCCESS but 409 (entitlement already held) → refund_due, no extra page", async () => {
   const { reconcile, calls } = harness({
     orders: [order(1)],
-    gateway: { pay_1: "SUCCESS" },
+    gateway: { pay_1: "OBSERVED_SUCCESS" },
     record: { pay_1: { error: "already purchased", status: 409 } },
   });
   const { summary } = await reconcile();
@@ -254,10 +259,10 @@ test("SUCCESS but 409 (entitlement already held) → refund_due, no extra page",
   assert.deepEqual(calls.reports, [], "recordPurchase already paged the duplicate charge");
 });
 
-test("SUCCESS but unrecordable (400) → refund_due and paged once", async () => {
+test("OBSERVED_SUCCESS but unrecordable (400) → refund_due and paged once", async () => {
   const { reconcile, calls } = harness({
     orders: [order(1)],
-    gateway: { pay_1: "SUCCESS" },
+    gateway: { pay_1: "OBSERVED_SUCCESS" },
     record: { pay_1: { error: "payment amount mismatch", status: 400 } },
   });
   const { summary } = await reconcile();
@@ -267,10 +272,10 @@ test("SUCCESS but unrecordable (400) → refund_due and paged once", async () =>
   assert.equal(calls.reports[0].kind, "reconcile_failed");
 });
 
-test("SUCCESS but a 5xx recording → stays open for the next run, paged", async () => {
+test("OBSERVED_SUCCESS but a 5xx recording → stays open for the next run, paged", async () => {
   const { reconcile, calls } = harness({
     orders: [order(1)],
-    gateway: { pay_1: "SUCCESS" },
+    gateway: { pay_1: "OBSERVED_SUCCESS" },
     record: { pay_1: { error: "purchase service unavailable", status: 503 } },
   });
   const { summary } = await reconcile();
@@ -282,7 +287,7 @@ test("SUCCESS but a 5xx recording → stays open for the next run, paged", async
 test("gateway down → order stays open, the rest of the batch still runs", async () => {
   const { reconcile, calls } = harness({
     orders: [order(1), order(2)],
-    gateway: { pay_1: new Error("gateway timeout"), pay_2: "SUCCESS" },
+    gateway: { pay_1: new Error("gateway timeout"), pay_2: "OBSERVED_SUCCESS" },
   });
   const { summary } = await reconcile();
   assert.equal(summary.errors, 1);
@@ -294,7 +299,7 @@ test("gateway down → order stays open, the rest of the batch still runs", asyn
 test("a failed ledger count leaves the order open instead of re-recording it", async () => {
   const { reconcile, calls } = harness({
     orders: [order(1)],
-    gateway: { pay_1: "SUCCESS" },
+    gateway: { pay_1: "OBSERVED_SUCCESS" },
     countError: { message: "fetch failed" },
   });
   const { summary } = await reconcile();
@@ -303,6 +308,54 @@ test("a failed ledger count leaves the order open instead of re-recording it", a
   assert.deepEqual(calls.records, []);
   assert.deepEqual(calls.reports, [], "no false 'repaired' page");
   assert.equal(statusOf(calls, "ord_1"), "open");
+});
+
+test("RECONCILED over UPI is recorded like OBSERVED_SUCCESS", async () => {
+  const { reconcile, calls } = harness({ orders: [order(1)], gateway: { pay_1: "RECONCILED" } });
+  const { summary } = await reconcile();
+  assert.equal(summary.repaired, 1);
+  assert.deepEqual(calls.records, ["pay_1"]);
+});
+
+test("MANUAL_REVIEW stays open for a person, unpaged and ungranted", async () => {
+  const { reconcile, calls } = harness({ orders: [order(1)], gateway: { pay_1: "MANUAL_REVIEW" } });
+  const { summary } = await reconcile();
+  assert.equal(summary.stillPending, 1);
+  assert.equal(summary.closed, 0);
+  assert.equal(statusOf(calls, "ord_1"), "open");
+  assert.deepEqual(calls.records, []);
+  assert.deepEqual(calls.reports, []);
+});
+
+test("SUCCESS (a COD/counter order) is closed as failed, paged once, never granted", async () => {
+  for (const method of ["COD", "CASH_COUNTER", "UPI"]) {
+    const { reconcile, calls } = harness({
+      orders: [order(1)],
+      gateway: { pay_1: { status: "SUCCESS", method } },
+    });
+    const { summary } = await reconcile();
+    assert.equal(summary.closed, 1, method);
+    assert.equal(statusOf(calls, "ord_1"), "failed", method);
+    assert.deepEqual(calls.records, [], method);
+    assert.deepEqual(calls.reports.map((r) => r.kind), ["reconcile_failed"], method);
+    assert.match(calls.reports[0].message, /non-UPI/, method);
+  }
+});
+
+test("a paid status on another method is closed as failed, paged once, never granted", async () => {
+  for (const status of ["OBSERVED_SUCCESS", "RECONCILED"]) {
+    for (const method of ["MANUAL_UPI", "COD", undefined]) {
+      const { reconcile, calls } = harness({
+        orders: [order(1)],
+        gateway: { pay_1: { status, method } },
+      });
+      const { summary } = await reconcile();
+      assert.equal(summary.closed, 1, `${status} ${method}`);
+      assert.equal(statusOf(calls, "ord_1"), "failed", `${status} ${method}`);
+      assert.deepEqual(calls.records, [], `${status} ${method}`);
+      assert.equal(calls.reports.length, 1, `${status} ${method}`);
+    }
+  }
 });
 
 test("featured repair: only the payer's own, unflagged listing", async () => {
@@ -367,4 +420,48 @@ test("a failed featured scan is paged but the run still succeeds", async () => {
   const res = await reconcile();
   assert.equal(res.ok, true);
   assert.equal(calls.reports[0].kind, "reconcile_failed");
+});
+
+test("listing-fee repair: re-applies listing_paid for the payer's own unpaid listing only", async () => {
+  const { reconcile, calls } = harness({
+    listingFees: [
+      { user_id: "lister", ref: "p_mine" }, // flag never landed → repair
+      { user_id: "lister", ref: "p_done" }, // already paid → skip
+      { user_id: "stranger", ref: "p_theirs" }, // payer isn't the lister → skip
+      { user_id: "lister", ref: null }, // no ref → skip
+    ],
+    properties: [
+      { id: "p_mine", user_id: "lister", listing_paid: false },
+      { id: "p_done", user_id: "lister", listing_paid: true },
+      { id: "p_theirs", user_id: "lister", listing_paid: false },
+    ],
+  });
+  const { summary } = await reconcile();
+  assert.equal(summary.listingFeeRepaired, 1);
+  assert.equal(summary.featuredRepaired, 0);
+  assert.deepEqual(calls.grants, [{ purpose: "listing_fee", userId: "lister", ref: "p_mine" }]);
+  assert.equal(calls.reports.at(-1).kind, "reconcile_repaired");
+  assert.match(calls.reports.at(-1).message, /listing_paid/);
+});
+
+test("listing-fee and featured repairs run side by side without crossing flags", async () => {
+  const { reconcile, calls } = harness({
+    featured: [{ user_id: "lister", ref: "p1" }],
+    listingFees: [{ user_id: "lister", ref: "p1" }],
+    properties: [{ id: "p1", user_id: "lister", featured: true, listing_paid: false }],
+  });
+  const { summary } = await reconcile();
+  assert.equal(summary.featuredRepaired, 0, "already featured");
+  assert.equal(summary.listingFeeRepaired, 1);
+  assert.deepEqual(calls.grants, [{ purpose: "listing_fee", userId: "lister", ref: "p1" }]);
+});
+
+test("a failed listing-fee grant is not counted", async () => {
+  const { reconcile } = harness({
+    listingFees: [{ user_id: "lister", ref: "p1" }],
+    properties: [{ id: "p1", user_id: "lister", listing_paid: false }],
+    grantOk: false,
+  });
+  const { summary } = await reconcile();
+  assert.equal(summary.listingFeeRepaired, 0);
 });

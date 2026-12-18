@@ -1,10 +1,10 @@
 import type { FeePurpose } from "./fees.ts";
-import type { PurchaseFailure } from "./payment-validation.ts";
+import { isPaid, type PurchaseFailure } from "./payment-validation.ts";
 
 /**
  * The reconcile-cron decision logic, with every side effect injected (same
- * pattern as lib/record-purchase.ts). No runtime imports, so `node --test`
- * loads it directly; app/api/cron/reconcile/route.ts wires Supabase, YouPI
+ * pattern as lib/record-purchase.ts). Its only runtime import is the
+ * import-free payment-validation module, so `node --test` loads it directly; app/api/cron/reconcile/route.ts wires Supabase, YouPI
  * and the recorder.
  */
 
@@ -18,7 +18,7 @@ export const RECONCILE_BATCH = 40;
  * Wall-clock point after which the sweep starts no new order, inside the
  * route's 60s maxDuration. One order can take ~20s at worst (two 8s gateway
  * timeouts, the 3s alert webhook, DB calls), so the last one must start by
- * 30s to leave room for itself and the featured repair. Vercel Hobby crons run
+ * 30s to leave room for itself and the flag repairs. Vercel Hobby crons run
  * once a day, so throughput has to come from looping within one run, not a
  * tighter schedule.
  */
@@ -30,6 +30,14 @@ export const RECONCILE_BUDGET_MS = 30_000;
 export const RECONCILE_BACKLOG_AGE_MS = 24 * 60 * 60_000;
 /** Property ids per `.in()` lookup, so the PostgREST URL stays short. */
 export const FEATURED_CHUNK = 100;
+
+/**
+ * Purchases whose entitlement is a flag on the listing: purpose → what the
+ * repair step calls it. The flag the listing is missing is read through
+ * listUnflagged, and re-applied through applyEntitlement.
+ */
+export const FLAG_PURPOSES = ["featured_property", "listing_fee"] as const;
+export type FlagPurpose = (typeof FLAG_PURPOSES)[number];
 
 /** Gateway statuses that close an order without anything to grant. */
 export const TERMINAL_ORDER_STATUS: Record<string, "failed" | "expired" | "cancelled"> = {
@@ -68,7 +76,7 @@ export interface ReconcileDeps {
   /** How many ledger rows hold this payment id. */
   countRecorded(paymentId: string): PromiseLike<{ count: number | null; error: DbError | null }>;
   /** The gateway's view of the payment (merchant key). Throws when unreachable. */
-  fetchPaymentStatus(paymentId: string): Promise<{ status: string }>;
+  fetchPaymentStatus(paymentId: string): Promise<{ status: string; method?: string }>;
   /** lib/purchases.ts recordPurchase(paymentId, null, { poll: false }). */
   recordPurchase(paymentId: string): Promise<PurchaseFailure | null>;
   markOrder(
@@ -76,13 +84,19 @@ export interface ReconcileDeps {
     patch: { status: OrderStatus; attempts: number; checked_at: string },
   ): PromiseLike<{ error: DbError | null }>;
   report(kind: string, message: string, context?: Record<string, unknown>): void | Promise<void>;
-  /** Every featured_property purchase (user + listing). */
-  listFeaturedPurchases(): PromiseLike<{
+  /** Every purchase of this purpose (user + listing). */
+  listFlagPurchases(purpose: FlagPurpose): PromiseLike<{
     data: { user_id: string; ref: string | null }[] | null;
     error: DbError | null;
   }>;
-  /** Of these listing ids, the ones whose featured flag is not set. */
-  listUnfeatured(ids: string[]): PromiseLike<{
+  /**
+   * Of these listing ids, the ones whose flag for this purpose is not set
+   * (featured = false for featured_property, listing_paid = false for listing_fee).
+   */
+  listUnflagged(
+    purpose: FlagPurpose,
+    ids: string[],
+  ): PromiseLike<{
     data: { id: string; user_id: string | null }[] | null;
     error: DbError | null;
   }>;
@@ -99,6 +113,7 @@ export interface ReconcileSummary {
   stillPending: number;
   errors: number;
   featuredRepaired: number;
+  listingFeeRepaired: number;
   /** True when the sweep ran out of time or an open order is past the backlog age. */
   backlog: boolean;
 }
@@ -141,7 +156,26 @@ export function createReconciler(deps: ReconcileDeps) {
         await mark(terminal);
         return;
       }
-      if (payment.status !== "SUCCESS") {
+      if (!isPaid(payment)) {
+        // SUCCESS is a COD/counter order in current YouPI, and a paid status on
+        // another method is not UPI money either. Archit only opens UPI
+        // payments, so neither is legitimate: close it, and page once.
+        if (
+          payment.status === "SUCCESS" ||
+          payment.status === "OBSERVED_SUCCESS" ||
+          payment.status === "RECONCILED"
+        ) {
+          summary.closed++;
+          await mark("failed");
+          await deps.report(
+            "reconcile_failed",
+            `Order ${order.order_id} has ${payment.status} via ${payment.method ?? "unknown method"} — a non-UPI payment on a UPI order; closed without granting`,
+            { ...ctx, status: payment.status, method: payment.method },
+          );
+          return;
+        }
+        // pending, or MANUAL_REVIEW (held for a person): leave it open. The
+        // 24h backlog alert pages if it lingers.
         summary.stillPending++;
         await mark("open");
         return;
@@ -277,45 +311,50 @@ export function createReconciler(deps: ReconcileDeps) {
     }
   }
 
-  /** Step 2: featured_property purchases whose listing never got its flag. */
-  async function repairFeatured(summary: ReconcileSummary): Promise<void> {
-    const { data: featured, error } = await deps.listFeaturedPurchases();
+  /**
+   * Step 2: purchases whose listing never got its flag (featured_property →
+   * featured, listing_fee → listing_paid). Returns how many were re-applied.
+   */
+  async function repairFlag(purpose: FlagPurpose): Promise<number> {
+    const label = purpose === "featured_property" ? "featured" : "listing-fee";
+    const { data: purchases, error } = await deps.listFlagPurchases(purpose);
     if (error) {
-      await deps.report("reconcile_failed", `featured scan failed: ${error.message}`);
-      return;
+      await deps.report("reconcile_failed", `${label} scan failed: ${error.message}`);
+      return 0;
     }
-    // listing id → the users who paid to boost it
+    // listing id → the users who paid for it
     const buyers = new Map<string, Set<string>>();
-    for (const p of featured ?? []) {
+    for (const p of purchases ?? []) {
       if (!p.ref || !p.user_id) continue;
       let set = buyers.get(p.ref);
       if (!set) buyers.set(p.ref, (set = new Set()));
       set.add(p.user_id);
     }
     const ids = [...buyers.keys()];
+    let repaired = 0;
     for (let i = 0; i < ids.length; i += FEATURED_CHUNK) {
       const chunk = ids.slice(i, i + FEATURED_CHUNK);
-      const { data: unflipped, error: propsError } = await deps.listUnfeatured(chunk);
+      const { data: unflagged, error: propsError } = await deps.listUnflagged(purpose, chunk);
       if (propsError) {
-        await deps.report("reconcile_failed", `featured lookup failed: ${propsError.message}`);
+        await deps.report("reconcile_failed", `${label} lookup failed: ${propsError.message}`);
         continue;
       }
-      for (const prop of unflipped ?? []) {
+      for (const prop of unflagged ?? []) {
         // Only the payer's own listing — same scope as the original grant. A
-        // listing with no lister, or whose lister never bought the boost, is
-        // left alone.
+        // listing with no lister, or whose lister never paid, is left alone.
         if (!prop.user_id || !buyers.get(prop.id)?.has(prop.user_id)) continue;
-        if (await deps.applyEntitlement("featured_property", prop.user_id, prop.id)) {
-          summary.featuredRepaired++;
-        }
+        if (await deps.applyEntitlement(purpose, prop.user_id, prop.id)) repaired++;
       }
     }
-    if (summary.featuredRepaired) {
+    if (repaired) {
       await deps.report(
         "reconcile_repaired",
-        `Re-applied ${summary.featuredRepaired} featured flag(s) that a paid boost never set`,
+        purpose === "featured_property"
+          ? `Re-applied ${repaired} featured flag(s) that a paid boost never set`
+          : `Re-applied ${repaired} listing_paid flag(s) that a paid listing fee never set`,
       );
     }
+    return repaired;
   }
 
   /**
@@ -325,11 +364,16 @@ export function createReconciler(deps: ReconcileDeps) {
    *    gateway; a SUCCESS that never reached the ledger is recorded through
    *    the normal recordPurchase path (same checks, same idempotency), and
    *    paged.
-   * 2. Featured flips: a featured_property purchase whose listing is not
-   *    featured had its flip fail — re-apply it.
+   * 2. Listing flags: a featured_property purchase whose listing is not
+   *    featured, or a listing_fee purchase whose listing is not listing_paid,
+   *    had its flip fail — re-apply it.
    *
-   * A failed order scan stops the run (ok:false) before the featured repair,
-   * as the route always has.
+   * Paid means UPI only (OBSERVED_SUCCESS or RECONCILED, method UPI). A paid
+   * status on another method, or SUCCESS (a COD/counter order), is closed and
+   * paged, never granted. MANUAL_REVIEW stays open for a person.
+   *
+   * A failed order scan stops the run (ok:false) before the flag repair, as
+   * the route always has.
    */
   async function reconcile(): Promise<ReconcileResult> {
     const summary: ReconcileSummary = {
@@ -341,10 +385,12 @@ export function createReconciler(deps: ReconcileDeps) {
       stillPending: 0,
       errors: 0,
       featuredRepaired: 0,
+      listingFeeRepaired: 0,
       backlog: false,
     };
     if (!(await sweepOrders(summary))) return { ok: false, error: "scan failed", summary };
-    await repairFeatured(summary);
+    summary.featuredRepaired = await repairFlag("featured_property");
+    summary.listingFeeRepaired = await repairFlag("listing_fee");
     return { ok: true, summary };
   }
 
